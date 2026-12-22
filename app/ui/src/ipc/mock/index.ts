@@ -7,6 +7,9 @@
 //   latency=15     milliseconds added to every call
 //   index=0        skip the simulated indexing run
 //   ai=on          start signed in, with AI on for the repo
+import { scopeMock } from "./scope";
+import { storyMock } from "./story";
+import { chaptersMock } from "./chapters";
 import type { Backend, BackendEvents, EventName } from "../api";
 import type { AiStatus } from "../bindings/AiStatus";
 import type { Architecture } from "../bindings/Architecture";
@@ -214,6 +217,9 @@ export function createMockBackend(): Backend {
         return { symbol: { id: card.id, name: card.name, path, line: card.start, confidence: "exact", depth: 0 }, dependents, dependencies, filesAffected: new Set(dependents.map((d) => d.path)).size };
       }),
     getModuleMap: () => delay(() => ({ ...clone(moduleMap), modules: moduleMap.modules.map(toModuleInfo) })),
+    ...scopeMock,
+    ...storyMock,
+    ...chaptersMock,
     getArchitecture: () => delay(() => clone(architecture)),
     search: (query, limit = 50) =>
       delay(() => {

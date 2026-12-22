@@ -15,20 +15,24 @@ use iso_index::FileRow;
 use crate::Engine;
 use crate::edges::{Binding, bindings};
 
-/// Cards are callables at the top level or directly inside a type (methods).
+/// Cards are callables at the top level or directly inside a type (methods). The type may be
+/// declared in another file, as with a Rust `impl` block: the method is still this file's content.
 fn is_card(s: &SymbolFact, facts: &FileFacts) -> bool {
     if !s.kind.is_callable() {
         return false;
     }
-    match &s.parent {
-        None => true,
-        Some(p) => facts.symbols.iter().any(|t| {
-            &t.qualified_name == p
-                && (t.kind.is_type_like()
-                    || t.kind == SymbolKind::Impl
-                    || t.kind == SymbolKind::Module)
-        }),
+    let Some(p) = &s.parent else { return true };
+    let mut parents = facts
+        .symbols
+        .iter()
+        .filter(|t| &t.qualified_name == p)
+        .peekable();
+    if parents.peek().is_none() {
+        return s.kind == SymbolKind::Method;
     }
+    parents.any(|t| {
+        t.kind.is_type_like() || t.kind == SymbolKind::Impl || t.kind == SymbolKind::Module
+    })
 }
 
 /// Nearest enclosing card for a qualified name (nested helpers count toward their card).
@@ -42,7 +46,7 @@ fn card_of<'a>(q: &str, cards: &'a HashMap<String, usize>) -> Option<(&'a str, u
     }
 }
 
-fn doc_summary(doc: &Option<String>) -> Option<Summary> {
+pub(crate) fn doc_summary(doc: &Option<String>) -> Option<Summary> {
     let d = doc.as_ref()?.trim();
     if d.is_empty() {
         return None;

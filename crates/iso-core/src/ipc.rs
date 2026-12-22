@@ -801,6 +801,265 @@ ipc! {
         pub after: Option<String>,
         pub monaco_lang: String,
     }
+
+    // ---------- scope map: one folder at a time ----------
+
+    /// Returned by `get_scope`: what is inside one folder, in reading order, and how the parts
+    /// use each other. Tests, generated files and type-only imports are left out of the links.
+    pub struct ScopeView {
+        /// The folder shown ("" for the root). Chains of single folders are skipped, so this can
+        /// be deeper than the folder asked for.
+        pub path: String,
+        /// Root to this folder, for the breadcrumb.
+        pub crumbs: Vec<ScopeCrumb>,
+        /// First sentence of the folder's README or module doc, if any.
+        pub doc: Option<String>,
+        /// Parts of the folder, users first and foundations last (row, then size).
+        pub boxes: Vec<ScopeBox>,
+        pub links: Vec<ScopeLink>,
+        /// Folders outside this one that use it, most imports first (at most 8).
+        pub used_by: Vec<ScopeOutside>,
+        /// Folders outside this one that it uses, most imports first (at most 8).
+        pub uses: Vec<ScopeOutside>,
+        /// Files left out: tests and fixtures, and files without code.
+        pub test_files: u32,
+        pub other_files: u32,
+        /// Share (0 to 1) of import weight between the boxes that goes against the order.
+        pub upward: f32,
+    }
+
+    pub struct ScopeCrumb {
+        pub path: String,
+        pub name: String,
+    }
+
+    pub struct ScopeBox {
+        /// Repo-relative path of the folder or file; `<folder>/*` for a group.
+        pub id: String,
+        pub name: String,
+        pub kind: ScopeKind,
+        /// 0 is the top row: parts that use others and are used by few.
+        pub row: u32,
+        pub files: u32,
+        pub lines: u32,
+        /// Tests under this part.
+        pub test_files: u32,
+        pub doc: Option<String>,
+        /// The functions and types the rest of the repo uses most (at most 5).
+        pub key_symbols: Vec<ScopeSymbol>,
+        /// For groups: the paths inside (at most 400).
+        pub members: Vec<String>,
+        /// Number of parts shown when this box is opened (0: a file).
+        pub children: u32,
+        /// Imports from and to the other boxes and the outside.
+        pub fan_in: u32,
+        pub fan_out: u32,
+    }
+
+    pub struct ScopeSymbol {
+        pub name: String,
+        pub path: String,
+        pub line: u32,
+        pub kind: SymbolKind,
+        /// Callers and type users in other parts.
+        pub used_by: u32,
+    }
+
+    pub struct ScopeLink {
+        pub from: String,
+        pub to: String,
+        /// File-level runtime imports.
+        pub imports: u32,
+        /// Resolved calls.
+        pub calls: u32,
+        /// Goes against the reading order: from a lower row to a higher one, or in a cycle.
+        pub upward: bool,
+    }
+
+    pub struct ScopeOutside {
+        pub path: String,
+        pub name: String,
+        pub imports: u32,
+    }
+
+    /// Returned by `get_scope_link`: the evidence behind one link, most used first.
+    pub struct LinkEvidence {
+        pub from_path: String,
+        pub line: u32,
+        pub to_path: String,
+        /// Imported names, or the called function.
+        pub names: Vec<String>,
+        pub call: bool,
+    }
+
+    /// Returned by `get_entry_points`: where a reader can start.
+    pub struct EntryPoint {
+        pub symbol: SymbolId,
+        pub path: String,
+        pub unit: String,
+        pub line: u32,
+        pub kind: EntryKind,
+        pub doc: Option<String>,
+        /// Folders that a trace of three calls reaches.
+        pub reach: u32,
+    }
+
+    // ---------- story: one function's calls across files ----------
+
+    /// Returned by `get_story`: a function's calls in order, followed into the functions they
+    /// reach. The sequence, data-flow and architecture diagrams are all drawn from this.
+    pub struct Story {
+        pub root: StoryTarget,
+        pub items: Vec<StoryItem>,
+        pub depth: u32,
+        /// Calls in the story, by how they resolved.
+        pub resolved: u32,
+        pub external: u32,
+        /// Calls whose target the index does not know (shown, marked).
+        pub unknown: u32,
+        /// Calls left out: built-ins and methods of standard types.
+        pub hidden: u32,
+        /// The size limit stopped the walk: some calls have `more` set.
+        pub truncated: bool,
+    }
+
+    pub struct StoryTarget {
+        pub symbol: SymbolId,
+        pub path: String,
+        /// Qualified name, and the id of its flow unit.
+        pub name: String,
+        /// The class, struct or interface it belongs to.
+        pub owner: Option<String>,
+        pub start: u32,
+        pub end: u32,
+        pub exported: bool,
+        pub doc: Option<String>,
+        pub params: Vec<ParamInfo>,
+        pub returns: Option<String>,
+        pub test: bool,
+    }
+
+    /// Returned by `find_paths`: how one place reaches another, shortest first.
+    pub struct PathSearch {
+        pub paths: Vec<CallPath>,
+        /// Functions visited; the search stops at a limit.
+        pub visited: u32,
+        pub truncated: bool,
+    }
+
+    pub struct CallPath {
+        pub steps: Vec<PathStep>,
+    }
+
+    pub struct PathStep {
+        pub target: StoryTarget,
+        /// Line of the call to this step in the step before it (0 for the first).
+        pub call_line: u32,
+        pub confidence: Confidence,
+    }
+
+    // ---------- change story ----------
+
+    /// Returned by `change_story`: a comparison cut into chapters, in reading order.
+    pub struct ChangeStory {
+        pub chapters: Vec<Chapter>,
+    }
+
+    pub struct Chapter {
+        pub id: String,
+        /// Built from the main changed symbol: `Terminals.open and 6 more`.
+        pub title: String,
+        pub kind: ChapterKind,
+        /// Why these files are together and why here: `Uses chapter 1`.
+        pub why: String,
+        /// Paths in reading order: what others depend on first, tests last.
+        pub files: Vec<String>,
+        pub additions: u32,
+        pub deletions: u32,
+        /// Changed symbols, the most connected first.
+        pub symbols: Vec<ChapterSymbol>,
+        /// Calls and imports between the symbols of this chapter.
+        pub links: Vec<ChapterLink>,
+        /// Earlier chapters this one uses.
+        pub uses: Vec<String>,
+    }
+
+    pub struct ChapterSymbol {
+        /// `path#name`.
+        pub id: String,
+        pub name: String,
+        pub path: String,
+        pub kind: SymbolKind,
+        pub change: ChangeKind,
+        pub signature_changed: bool,
+        pub line: u32,
+        /// Callers in files the change does not touch.
+        pub outside_callers: u32,
+        pub test: bool,
+    }
+
+    pub struct ChapterLink {
+        pub from: String,
+        pub to: String,
+        /// The call is new in this change.
+        pub added: bool,
+    }
+
+    // ---------- saved diagrams ----------
+
+    /// A diagram the user made. The drawing is not stored: only where it starts and what the user
+    /// chose, so it is drawn again from the code as it is now.
+    pub struct Diagram {
+        pub id: String,
+        pub title: String,
+        pub kind: DiagramKind,
+        pub path: String,
+        pub unit: String,
+        /// The UI's choices (depth, grouping, folded and hidden parts, names, notes) as JSON.
+        pub state: String,
+        /// Unix seconds.
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        pub updated_at: u64,
+    }
+}
+
+/// One step of a story. Blocks keep the control flow around the calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(TS))]
+#[cfg_attr(feature = "ts", ts(export))]
+#[serde(tag = "t", rename_all = "lowercase", rename_all_fields = "camelCase")]
+pub enum StoryItem {
+    Call {
+        /// Position in the story (`0.2.1`): stable while the code is the same.
+        id: String,
+        label: String,
+        line: u32,
+        awaited: bool,
+        resolution: StoryResolution,
+        confidence: Confidence,
+        /// The function called, when it is in the repo.
+        target: Option<StoryTarget>,
+        /// Package, for external calls; the receiver's type for unknown ones, when known.
+        external: Option<String>,
+        /// What happens inside the callee.
+        children: Vec<StoryItem>,
+        /// The callee has calls that are not in `children` (depth or size limit).
+        more: bool,
+        /// The callee is already open above this call.
+        recursive: bool,
+    },
+    Block {
+        kind: crate::BlockKind,
+        kw: String,
+        label: String,
+        line: u32,
+        children: Vec<StoryItem>,
+    },
+    Exit {
+        kind: crate::ExitKind,
+        label: String,
+        line: u32,
+    },
 }
 
 macro_rules! ipc_enum {
@@ -828,6 +1087,11 @@ ipc_enum! {
     pub enum ReviewKind { Risk, Check, Info }
     pub enum AiTask { Summaries, Modules, Architecture, Review }
     pub enum AiRequestState { Running, Done, Failed }
+    pub enum ScopeKind { Folder, File, Group }
+    pub enum EntryKind { Main, Command, Handler, Export }
+    pub enum StoryResolution { Repo, External, Unknown }
+    pub enum ChapterKind { Core, Support, Tests, Config, Docs }
+    pub enum DiagramKind { Sequence, Dataflow, Architecture }
 }
 
 #[cfg(all(test, feature = "ts"))]

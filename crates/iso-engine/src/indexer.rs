@@ -628,7 +628,13 @@ impl Engine {
         let mut dependents: HashSet<FileId> = HashSet::new();
         self.index.read(|c| {
             for f in exports_changed.iter().chain(deleted_ids.iter()) {
-                for (imp, _) in iso_index::importers_of(c, *f)? {
+                let importers = iso_index::importers_of(c, *f)?.into_iter().map(|x| x.0);
+                // Calls also reach a file through a type or a full Rust path, without importing
+                // it; and Rust methods can be in another file than their type.
+                for imp in importers
+                    .chain(iso_index::callers_of_file(c, *f)?)
+                    .chain(iso_index::importers_of_impl_types(c, *f)?)
+                {
                     if !edge_targets.contains(&imp) && !deleted_ids.contains(&imp) {
                         dependents.insert(imp);
                     }

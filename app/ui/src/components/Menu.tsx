@@ -10,7 +10,7 @@ export type MenuItem =
   | { kind: "sep" }
   | { kind: "label"; label: ReactNode };
 
-export function Menu({ label, items, className, align = "right", ariaLabel }: { label: ReactNode; items: MenuItem[]; className?: string; align?: "left" | "right"; ariaLabel?: string }) {
+export function Menu({ label, items, className, align = "right", ariaLabel, onOpen }: { /** Runs as the menu opens, to load what it lists. */ onOpen?(): void;  label: ReactNode; items: MenuItem[]; className?: string; align?: "left" | "right"; ariaLabel?: string }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -33,7 +33,7 @@ export function Menu({ label, items, className, align = "right", ariaLabel }: { 
   }, [open]);
   return (
     <div className={`menu ${className ?? ""}`} ref={box}>
-      <button type="button" className="iso-btn menu-btn" aria-haspopup="menu" aria-expanded={open} aria-label={ariaLabel} onClick={() => setOpen(!open)}>
+      <button type="button" className="iso-btn menu-btn" aria-haspopup="menu" aria-expanded={open} aria-label={ariaLabel} onClick={() => (!open && onOpen?.(), setOpen(!open))}>
         {label} <span className="caret" aria-hidden="true">▾</span>
       </button>
       {open && (

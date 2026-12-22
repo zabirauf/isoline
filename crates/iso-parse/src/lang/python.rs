@@ -25,12 +25,14 @@ use std::path::Path;
 
 use iso_core::{
     CallFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language, RefFact,
-    SymbolFact, SymbolKind,
+    SymbolFact, SymbolKind, TypeFactKind,
 };
 use tree_sitter::Node;
 
 use crate::Extractor;
-use crate::util::{UniqueNames, clean_doc, clip, head_until, line, node_hash, text};
+use crate::util::{
+    TypeFacts, UniqueNames, clean_doc, clip, end_line, head_until, line, node_hash, text,
+};
 
 pub struct PythonExtractor;
 pub static PYTHON: PythonExtractor = PythonExtractor;
@@ -46,6 +48,7 @@ impl Extractor for PythonExtractor {
         x.walk(root);
         x.facts.has_errors = root.has_error();
         x.facts.calls.sort_by_key(|c| c.line);
+        x.facts.types = std::mem::take(&mut x.types).finish(&x.facts.calls);
         x.facts
     }
     /// Call flow (workstream H, `flow/python.rs`); imports come from this extractor's facts.
@@ -84,6 +87,7 @@ struct Py<'a> {
     shadows: Vec<HashSet<String>>,
     unique: UniqueNames,
     seen_refs: HashSet<(Option<usize>, String, bool, u32)>,
+    types: TypeFacts,
 }
 
 impl<'a> Py<'a> {
@@ -96,6 +100,7 @@ impl<'a> Py<'a> {
             shadows: vec![HashSet::new()],
             unique: UniqueNames::default(),
             seen_refs: HashSet::new(),
+            types: TypeFacts::default(),
         }
     }
 
@@ -334,7 +339,98 @@ impl<'a> Py<'a> {
         }
     }
 
+    fn name_of(&self, i: Option<usize>) -> Option<String> {
+        i.map(|i| self.facts.symbols[i].qualified_name.clone())
+    }
+
+    /// Type facts for `x = …`, `x: T = …`, class fields and `self.x = …`.
+    fn assignment_type(&mut self, a: Node, ctx: Ctx) {
+        let Some(left) = a.child_by_field_name("left") else {
+            return;
+        };
+        let declared = a.child_by_field_name("type").map(|t| clip(self.t(t), 160));
+        let right = a.child_by_field_name("right");
+        let at = line(a);
+        if left.kind() == "identifier" {
+            let ty = declared.or_else(|| right.and_then(|v| self.value_type(v)));
+            match ctx.sym {
+                Some(class) if ctx.in_class => {
+                    if let Some(ty) = ty {
+                        let owner = self.facts.symbols[class].qualified_name.clone();
+                        self.types
+                            .member(TypeFactKind::Field, &owner, self.t(left), &ty, at);
+                    }
+                }
+                _ => {
+                    let end = match ctx.func {
+                        Some(f) => self.facts.symbols[f].end_line,
+                        None => u32::MAX,
+                    };
+                    self.types
+                        .var(self.name_of(ctx.func), self.t(left), ty, (at, end));
+                }
+            }
+            return;
+        }
+        let of_self = left.kind() == "attribute"
+            && left
+                .child_by_field_name("object")
+                .is_some_and(|o| self.t(o) == "self");
+        if of_self
+            && let Some(name) = left.child_by_field_name("attribute")
+            && let Some(class) = ctx.func.and_then(|f| self.facts.symbols[f].parent.clone())
+        {
+            // `self.x = x` takes the type of the parameter.
+            let param = right
+                .filter(|r| r.kind() == "identifier")
+                .and_then(|r| self.types.last_var(self.t(r)))
+                .map(str::to_string);
+            let ty = declared.or(param).or_else(|| {
+                right
+                    .filter(|r| r.kind() != "identifier")
+                    .and_then(|v| self.value_type(v))
+            });
+            if let Some(ty) = ty {
+                self.types
+                    .member(TypeFactKind::Field, &class, self.t(name), &ty, at);
+            }
+        }
+    }
+
+    fn value_type(&self, v: Node) -> Option<String> {
+        let mut out = String::from("=");
+        self.simple(v, &mut out, 0)?;
+        (out.len() <= 160).then_some(out)
+    }
+
+    /// An expression of names, attributes and calls, without arguments.
+    fn simple(&self, e: Node, out: &mut String, depth: u32) -> Option<()> {
+        if depth > 10 {
+            return None;
+        }
+        match e.kind() {
+            "identifier" => out.push_str(self.t(e)),
+            "attribute" => {
+                self.simple(e.child_by_field_name("object")?, out, depth + 1)?;
+                out.push('.');
+                out.push_str(self.t(e.child_by_field_name("attribute")?));
+            }
+            "call" => {
+                self.simple(e.child_by_field_name("function")?, out, depth + 1)?;
+                out.push_str("()");
+            }
+            "await" | "parenthesized_expression" => {
+                self.simple(e.named_child(0)?, out, depth + 1)?
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     fn push_assignment_parts(&mut self, a: Node<'a>, ctx: Ctx, stack: &mut Vec<(Node<'a>, Ctx)>) {
+        if a.kind() == "assignment" {
+            self.assignment_type(a, ctx);
+        }
         if let Some(left) = a.child_by_field_name("left")
             && left.kind() != "identifier"
         {
@@ -386,6 +482,14 @@ impl<'a> Py<'a> {
                 ..ctx
             };
             if let Some(sc) = def.child_by_field_name("superclasses") {
+                let owner = self.facts.symbols[idx].qualified_name.clone();
+                let mut c = sc.walk();
+                for b in sc.named_children(&mut c) {
+                    if matches!(b.kind(), "identifier" | "attribute") {
+                        self.types
+                            .member(TypeFactKind::Extends, &owner, "", self.t(b), line(b));
+                    }
+                }
                 stack.push((sc, inner));
             }
             if let Some(b) = body {
@@ -421,9 +525,28 @@ impl<'a> Py<'a> {
             type_checking: ctx.type_checking,
         };
         if let Some(p) = params_node {
+            let at = (line(def), end_line(def));
+            let mut c = p.walk();
+            for ch in p.named_children(&mut c) {
+                let name = ch.child_by_field_name("name").or_else(|| first_named(ch));
+                let name = if ch.kind() == "identifier" {
+                    Some(ch)
+                } else {
+                    name
+                };
+                if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+                    let ty = ch.child_by_field_name("type").map(|t| clip(self.t(t), 160));
+                    self.types
+                        .var(self.name_of(Some(idx)), self.t(name), ty, at);
+                }
+            }
             self.push_param_parts(p, inner, stack);
         }
         if let Some(r) = def.child_by_field_name("return_type") {
+            let owner = self.facts.symbols[idx].qualified_name.clone();
+            let ty = clip(self.t(r), 160);
+            self.types
+                .member(TypeFactKind::Returns, &owner, "", &ty, line(r));
             stack.push((r, inner));
         }
         if let Some(b) = body {

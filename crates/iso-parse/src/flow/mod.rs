@@ -728,13 +728,14 @@ impl<'w, 't, 's> Walker<'w, 't, 's> {
                 let body = field(node, f.body);
                 let init_label = match init {
                     Some(i) => label(self.text(i).trim_end().trim_end_matches(';'), 20),
-                    None => self.t(node, 20),
+                    None => String::new(),
                 };
-                let head = format!(
-                    "for ({}; {}; …)",
-                    init_label,
-                    cond_n.map(|c| self.t(c, 30)).unwrap_or_default()
-                );
+                let head = if init.is_none() && cond_n.is_none() && incr.is_none() {
+                    "for (;;)".to_string()
+                } else {
+                    let cond = cond_n.map(|c| self.t(c, 30)).unwrap_or_default();
+                    format!("for ({init_label}; {cond}; …)")
+                };
                 let mut out = self.walk(init, ctx);
                 let mut b = self.walk(cond_n, ctx);
                 b.extend(self.walk(body, &ctx.with_cond()));

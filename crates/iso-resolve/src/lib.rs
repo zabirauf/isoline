@@ -82,7 +82,7 @@ pub trait Resolver: Send + Sync {
 pub struct Resolvers {
     pub js: js::JsResolver,
     pub python: python::PythonResolver,
-    pub rust: rust::RustResolver,
+    pub rust: std::sync::Arc<rust::RustResolver>,
     pub html: html::LinkResolver,
 }
 
@@ -91,7 +91,7 @@ impl Resolvers {
         Resolvers {
             js: js::JsResolver::new(repo),
             python: python::PythonResolver::new(repo),
-            rust: rust::RustResolver::new(repo),
+            rust: std::sync::Arc::new(rust::RustResolver::new(repo)),
             html: html::LinkResolver::new(repo),
         }
     }

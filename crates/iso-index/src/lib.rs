@@ -1004,6 +1004,260 @@ pub fn imports_to_recheck(
     Ok(out)
 }
 
+// ---------------------------------------------------------------- scope map
+
+/// One file for the scope map: id, path, language, lines, binary.
+pub type ScopeFile = (i64, String, Language, u32, bool);
+
+pub fn scope_files(conn: &Connection) -> Result<Vec<ScopeFile>> {
+    let mut st = conn.prepare_cached("SELECT id, path, lang, lines, status FROM files")?;
+    Ok(st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                Language::parse(r.get_ref(2)?.as_str()?),
+                r.get(3)?,
+                r.get_ref(4)?.as_str()? == "skipped",
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Resolved imports that exist at run time, as (importer, imported, is a re-export).
+/// Type-only imports are left out, and so are Rust `mod` lines: they say where a file is, not that it is used.
+pub fn runtime_import_pairs(conn: &Connection) -> Result<Vec<(i64, i64, bool)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT file_id, resolved_file_id, kind, names_json FROM imports
+         WHERE resolved_file_id IS NOT NULL AND resolved_file_id != file_id AND type_only = 0",
+    )?;
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let kind = r.get_ref(2)?.as_str()?;
+        if kind != "mod" && !names_type_only(r.get_ref(3)?.as_str()?) {
+            out.push((r.get(0)?, r.get(1)?, kind == "reexport"));
+        }
+    }
+    Ok(out)
+}
+
+/// Every name of the statement is marked `type` (`import { type A } from …`).
+fn names_type_only(names_json: &str) -> bool {
+    names_json.contains("\"type_only\":true") && !names_json.contains("\"type_only\":false")
+}
+
+/// One function or type for the scope map.
+#[derive(Clone, Copy, Debug)]
+pub struct ScopeSymbolRow {
+    pub id: i64,
+    pub file: i64,
+    pub line: u32,
+    pub kind: SymbolKind,
+    pub exported: bool,
+    /// Declared at the top of its file, not inside a class or function.
+    pub top: bool,
+    /// Its name is `main` or `Main`.
+    pub main: bool,
+    /// Its name ends with `Command`.
+    pub command: bool,
+    /// Its name says that it starts a program: `startGatewayServer`, `runCli`.
+    pub starts: bool,
+}
+
+fn starts_program(name: &str) -> bool {
+    ["start", "run", "serve", "launch"]
+        .iter()
+        .filter_map(|v| name.strip_prefix(v))
+        .any(|rest| {
+            [
+                "Server", "Daemon", "Cli", "CLI", "App", "_server", "_daemon", "_cli", "_app",
+            ]
+            .iter()
+            .any(|e| rest.ends_with(e))
+        })
+}
+
+/// Functions, methods and types of the whole repo, without their text.
+pub fn scope_symbols(conn: &Connection) -> Result<Vec<ScopeSymbolRow>> {
+    let mut st = conn.prepare_cached(
+        "SELECT id, file_id, start_line, kind, exported, parent IS NULL, name FROM symbols",
+    )?;
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let kind = SymbolKind::parse(r.get_ref(3)?.as_str()?);
+        if !kind.is_callable() && !kind.is_type_like() {
+            continue;
+        }
+        let name = r.get_ref(6)?.as_str()?;
+        out.push(ScopeSymbolRow {
+            id: r.get(0)?,
+            file: r.get(1)?,
+            line: r.get(2)?,
+            kind,
+            exported: r.get(4)?,
+            top: r.get(5)?,
+            main: matches!(name, "main" | "Main"),
+            command: name.ends_with("Command"),
+            starts: starts_program(name),
+        });
+    }
+    Ok(out)
+}
+
+/// Resolved calls and type uses, as (from, to, is a call).
+pub fn scope_uses(conn: &Connection) -> Result<Vec<(i64, i64, bool)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT from_symbol, to_symbol, kind FROM edges WHERE to_symbol IS NOT NULL",
+    )?;
+    Ok(st
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get_ref(2)?.as_str()? == "call"))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Moves whenever a run changed files, facts or edges: file count, sum of parse times, the last
+/// rows of imports and edges (both are only ever deleted and inserted), and the tree's hash.
+/// Cheap enough to ask on every request, unlike a reload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeStamp {
+    pub files: i64,
+    pub parsed: i64,
+    pub last_import: i64,
+    pub last_edge: i64,
+    pub root_hash: Option<String>,
+}
+
+pub fn scope_stamp(conn: &Connection) -> Result<ScopeStamp> {
+    let last = |table: &str| -> Result<i64> {
+        Ok(conn
+            .prepare_cached(&format!("SELECT COALESCE(MAX(rowid), 0) FROM {table}"))?
+            .query_row([], |r| r.get(0))?)
+    };
+    let (files, parsed) = conn
+        .prepare_cached("SELECT COUNT(*), COALESCE(SUM(parsed_at % 1000000007), 0) FROM files")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(ScopeStamp {
+        files,
+        parsed,
+        last_import: last("imports")?,
+        last_edge: last("edges")?,
+        root_hash: meta_get(conn, "root_hash")?,
+    })
+}
+
+/// Lines where one file imports another at run time, with the imported names.
+pub fn imports_between(
+    conn: &Connection,
+    from: FileId,
+    to: FileId,
+) -> Result<Vec<(u32, Vec<String>)>> {
+    let mut st = conn.prepare_cached(
+        // `+`: look up by the importer. A file imported from everywhere has thousands of rows.
+        "SELECT line, names_json FROM imports
+         WHERE file_id = ?1 AND +resolved_file_id = ?2 AND type_only = 0 AND kind != 'mod' ORDER BY line",
+    )?;
+    let rows = st
+        .query_map(params![from.as_i64(), to.as_i64()], |r| {
+            Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, n)| !names_type_only(n))
+        .map(|(line, n)| {
+            let names: Vec<ImportedName> = serde_json::from_str(&n).unwrap_or_default();
+            let names = names.into_iter().filter(|n| !n.type_only);
+            (line, names.map(|n| n.name).collect())
+        })
+        .collect())
+}
+
+/// Calls from one file to functions of another: line and qualified name.
+pub fn calls_between(conn: &Connection, from: FileId, to: FileId) -> Result<Vec<(u32, String)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT e.line, s.qualified_name FROM edges e JOIN symbols s ON s.id = e.to_symbol
+         WHERE e.from_file = ?1 AND e.kind = 'call' AND s.file_id = ?2 ORDER BY e.line",
+    )?;
+    Ok(st
+        .query_map(params![from.as_i64(), to.as_i64()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Files that import any of these packages.
+pub fn files_using_packages(conn: &Connection, names: &[&str]) -> Result<Vec<i64>> {
+    let marks = vec!["?"; names.len()].join(",");
+    let mut st = conn.prepare(&format!(
+        "SELECT DISTINCT file_id FROM imports WHERE external IN ({marks})"
+    ))?;
+    Ok(st
+        .query_map(rusqlite::params_from_iter(names.iter()), |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Files with a call or type edge into this file.
+pub fn callers_of_file(conn: &Connection, file: FileId) -> Result<Vec<FileId>> {
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT e.from_file FROM symbols s JOIN edges e ON e.to_symbol = s.id
+         WHERE s.file_id = ?1 AND e.from_file <> ?1",
+    )?;
+    Ok(st
+        .query_map([file.as_i64()], |r| Ok(FileId::from_i64(r.get(0)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// For a Rust file with `impl` blocks of types declared elsewhere: the files that import those
+/// types' files.
+pub fn importers_of_impl_types(conn: &Connection, file: FileId) -> Result<Vec<FileId>> {
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT u.file_id FROM symbols m
+         JOIN files f ON f.id = m.file_id AND f.lang = 'rust'
+         JOIN imports i ON i.file_id = m.file_id AND i.resolved_file_id <> m.file_id
+         JOIN symbols t ON t.file_id = i.resolved_file_id AND t.name = m.parent AND t.kind <> 'method'
+         JOIN imports u ON u.resolved_file_id = t.file_id
+         WHERE m.file_id = ?1 AND m.kind = 'method'
+         AND NOT EXISTS (SELECT 1 FROM symbols o WHERE o.file_id = m.file_id AND o.qualified_name = m.parent)",
+    )?;
+    Ok(st
+        .query_map([file.as_i64()], |r| Ok(FileId::from_i64(r.get(0)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Any function or method with this name.
+pub fn has_callable(conn: &Connection, name: &str) -> Result<bool> {
+    let mut st = conn.prepare_cached(
+        "SELECT 1 FROM symbols WHERE name = ?1 AND kind IN ('function', 'method') LIMIT 1",
+    )?;
+    Ok(st.exists([name])?)
+}
+
+/// Rust methods with this qualified name (`Type.method`), in any file.
+pub fn rust_methods(conn: &Connection, qualified: &str) -> Result<Vec<(SymbolId, FileId)>> {
+    let name = qualified.rsplit('.').next().unwrap_or(qualified);
+    let mut st = conn.prepare_cached(
+        "SELECT s.id, s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.name = ?1 AND s.qualified_name = ?2 AND s.kind = 'method' AND f.lang = 'rust'",
+    )?;
+    Ok(st
+        .query_map([name, qualified], |r| {
+            Ok((SymbolId::from_i64(r.get(0)?), FileId::from_i64(r.get(1)?)))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Rust files and Cargo manifests, for resolving Rust paths without an index run.
+pub fn rust_paths(conn: &Connection) -> Result<Vec<String>> {
+    let mut st =
+        conn.prepare("SELECT path FROM files WHERE lang = 'rust' OR path LIKE '%Cargo.toml'")?;
+    Ok(st
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

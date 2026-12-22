@@ -15,13 +15,20 @@ use iso_jobs::JobQueue;
 use parking_lot::{Mutex, RwLock};
 
 mod ai;
+mod calls;
+mod chapters;
 mod compare;
+mod diagrams;
 mod edges;
 mod git;
 mod indexer;
 mod modules;
+mod noise;
+mod paths;
 mod precise;
+mod scope;
 pub mod sig;
+mod story;
 mod view;
 mod watch;
 
@@ -119,6 +126,8 @@ pub struct Engine {
     /// `module_map` and `tree` for an index generation.
     pub(crate) module_map_cache: parking_lot::Mutex<Option<(u64, iso_core::ipc::ModuleMap)>>,
     pub(crate) tree_cache: parking_lot::Mutex<Option<(u64, iso_core::ipc::TreeNode)>>,
+    /// What the scope map reads, kept until the index changes.
+    pub(crate) scope_cache: scope::Cache,
     pub derived: Derived,
     pub queue: JobQueue,
     pub(crate) sink: RwLock<Option<Sink>>,
@@ -126,6 +135,8 @@ pub struct Engine {
     pub(crate) indexing: AtomicBool,
     /// Serializes index runs (full and incremental) so writes never interleave.
     pub(crate) index_lock: Mutex<()>,
+    /// Resolves Rust paths before the first index run of this process.
+    pub(crate) rust_resolver: Mutex<Option<Arc<iso_resolve::rust::RustResolver>>>,
     pub(crate) ai_enabled: AtomicBool,
     pub(crate) ai_hook: RwLock<Option<Arc<dyn AiHook>>>,
     /// The git work tree the repo is in, looked up on first use.
@@ -133,6 +144,8 @@ pub struct Engine {
     /// Watcher batches seen; with git's own files, decides when a cached status is stale.
     pub(crate) fs_epoch: std::sync::atomic::AtomicU64,
     pub(crate) git_status_cache: Mutex<Option<(git::StatusKey, iso_core::ipc::GitStatus)>>,
+    /// Serializes changes to the saved diagrams.
+    pub(crate) diagrams_lock: Mutex<()>,
 }
 
 impl Engine {
@@ -150,10 +163,11 @@ impl Engine {
         let index = Index::open(&index_path(data, &root))?;
         index.write(|tx| {
             iso_index::meta_set(tx, "root", &root.to_string_lossy())?;
-            // An upgraded extractor changes facts for unchanged files: reprocess everything once.
+            // An upgraded extractor changes facts for unchanged files: reprocess everything once,
+            // edges included (they depend on facts of other files, so all are written again).
             let v = iso_core::cache::EXTRACTOR_VERSION.to_string();
             if iso_index::meta_get(tx, "extractor_version")?.as_deref() != Some(v.as_str()) {
-                tx.execute("UPDATE files SET status = 'pending'", [])?;
+                tx.execute("UPDATE files SET status = 'pending', facts_hash = NULL", [])?;
                 iso_index::meta_set(tx, "extractor_version", &v)?;
             }
             Ok(())
@@ -173,6 +187,7 @@ impl Engine {
             index,
             module_map_cache: Default::default(),
             tree_cache: Default::default(),
+            scope_cache: Default::default(),
             derived: Derived::new(2048),
             queue: JobQueue::new(),
             sink: RwLock::new(None),
@@ -183,11 +198,13 @@ impl Engine {
             }),
             indexing: AtomicBool::new(false),
             index_lock: Mutex::new(()),
+            rust_resolver: Mutex::new(None),
             ai_enabled: AtomicBool::new(ai),
             ai_hook: RwLock::new(None),
             git: std::sync::OnceLock::new(),
             fs_epoch: Default::default(),
             git_status_cache: Mutex::new(None),
+            diagrams_lock: Mutex::new(()),
         }))
     }
 

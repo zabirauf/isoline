@@ -79,6 +79,12 @@
       {"from": "Shape.fmt", "name": "fmt", "type_position": true, "line": 65},
       {"from": "Shape.fmt", "name": "PI", "type_position": false, "line": 66},
       {"from": "total", "name": "Map", "type_position": true, "line": 76}
+    ],
+    "types": [
+      {"kind": "extends", "owner": "shapes.Circle", "ty": "Area", "line": 21},
+      {"kind": "returns", "owner": "Shape.new", "ty": "Self", "line": 49},
+      {"kind": "var", "owner": "Shape.load", "name": "m", "ty": "=Map::new()", "line": 57, "end": 61},
+      {"kind": "var", "owner": "total", "name": "m", "line": 76, "end": 78}
     ]
   }
 }

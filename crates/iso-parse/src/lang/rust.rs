@@ -30,13 +30,14 @@ use std::path::Path;
 
 use iso_core::{
     CallFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language, RefFact,
-    SymbolFact, SymbolKind,
+    SymbolFact, SymbolKind, TypeFactKind,
 };
 use tree_sitter::Node;
 
 use crate::Extractor;
 use crate::util::{
-    UniqueNames, clip, end_line, head_until, line, node_hash, strip_comment_markers, text,
+    TypeFacts, UniqueNames, clip, end_line, head_until, line, node_hash, strip_comment_markers,
+    text,
 };
 
 pub struct RustExtractor;
@@ -53,6 +54,7 @@ impl Extractor for RustExtractor {
         x.walk(root);
         x.facts.has_errors = root.has_error();
         x.facts.calls.sort_by_key(|c| c.line);
+        x.facts.types = std::mem::take(&mut x.types).finish(&x.facts.calls);
         x.facts
     }
     /// Call flow (workstream H, `flow/rust.rs`); imports come from this extractor's facts.
@@ -95,6 +97,7 @@ struct Rs<'a> {
     seen_refs: HashSet<(Option<usize>, String, bool, u32)>,
     /// `names` entries that are `impl` block scopes.
     impl_scopes: HashSet<usize>,
+    types: TypeFacts,
 }
 
 type Stack<'a> = Vec<(Node<'a>, Ctx)>;
@@ -109,6 +112,7 @@ impl<'a> Rs<'a> {
             unique: UniqueNames::default(),
             seen_refs: HashSet::new(),
             impl_scopes: HashSet::new(),
+            types: TypeFacts::default(),
         }
     }
 
@@ -221,7 +225,6 @@ impl<'a> Rs<'a> {
             | "block_comment"
             | "macro_definition"
             | "visibility_modifier"
-            | "closure_parameters"
             | "lifetime"
             | "label" => {}
             "call_expression" => self.call(n, ctx, stack),
@@ -267,7 +270,57 @@ impl<'a> Rs<'a> {
                     stack.push((b, ctx));
                 }
             }
+            "closure_parameters" => {
+                let at = n
+                    .parent()
+                    .map_or((line(n), end_line(n)), |c| (line(c), end_line(c)));
+                let mut c = n.walk();
+                for p in n.named_children(&mut c) {
+                    match (
+                        p.child_by_field_name("pattern"),
+                        p.child_by_field_name("type"),
+                    ) {
+                        (Some(pat), Some(ty)) if p.kind() == "parameter" => {
+                            self.bind(pat, Some(self.type_text(ty)), ctx, at)
+                        }
+                        _ => self.bind(p, None, ctx, at),
+                    }
+                }
+            }
+            "match_arm" => {
+                if let Some(p) = n.child_by_field_name("pattern") {
+                    self.bind(p, None, ctx, (line(n), end_line(n)));
+                }
+                push_children(n, ctx, stack);
+            }
+            "let_condition" => {
+                let mut scope = n;
+                while let Some(p) = scope.parent()
+                    && matches!(scope.kind(), "let_condition" | "let_chain")
+                {
+                    scope = p;
+                }
+                if let Some(p) = n.child_by_field_name("pattern") {
+                    let ty = n
+                        .child_by_field_name("value")
+                        .and_then(|v| self.value_type(v));
+                    self.bind(p, ty, ctx, (line(n), end_line(scope)));
+                }
+                push_children(n, ctx, stack);
+            }
             "let_declaration" | "for_expression" => {
+                if let Some(p) = n.child_by_field_name("pattern") {
+                    let is_let = n.kind() == "let_declaration";
+                    let ty = match n.child_by_field_name("type") {
+                        Some(t) => Some(self.type_text(t)),
+                        None if is_let => n
+                            .child_by_field_name("value")
+                            .and_then(|v| self.value_type(v)),
+                        None => None,
+                    };
+                    let scope = n.parent().filter(|_| is_let).unwrap_or(n);
+                    self.bind(p, ty, ctx, (line(n), end_line(scope)));
+                }
                 let mut c = n.walk();
                 for (i, ch) in n.children(&mut c).enumerate() {
                     if !ch.is_named() {
@@ -288,6 +341,21 @@ impl<'a> Rs<'a> {
                 }
             }
             "enum_variant" | "field_declaration" => {
+                let owner = n
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .filter(|p| matches!(p.kind(), "struct_item" | "union_item"));
+                if let (Some(_), Some(from), Some(name), Some(ty)) = (
+                    owner,
+                    ctx.from,
+                    n.child_by_field_name("name"),
+                    n.child_by_field_name("type"),
+                ) {
+                    let ty = self.type_text(ty);
+                    let (owner, name) = (self.names[from].clone(), self.t(name));
+                    self.types
+                        .member(TypeFactKind::Field, &owner, name, &ty, line(n));
+                }
                 let mut c = n.walk();
                 for (i, ch) in n.children(&mut c).enumerate() {
                     if ch.is_named() && n.field_name_for_child(i as u32) != Some("name") {
@@ -299,6 +367,102 @@ impl<'a> Rs<'a> {
             "type_identifier" => self.reference(n, ctx, true),
             _ => push_children(n, ctx, stack),
         }
+    }
+
+    /// Type text, whitespace collapsed.
+    fn type_text(&self, t: Node) -> String {
+        clip(self.t(t), 160)
+    }
+
+    /// Type facts for the names a pattern binds. Only `x`, `Some(x)` and `Ok(x)` take the type.
+    fn bind(&mut self, pat: Node, ty: Option<String>, ctx: Ctx, at: (u32, u32)) {
+        let mut pat = pat;
+        while matches!(
+            pat.kind(),
+            "mut_pattern" | "ref_pattern" | "reference_pattern"
+        ) {
+            match pat.named_child(pat.named_child_count().saturating_sub(1) as u32) {
+                Some(p) => pat = p,
+                None => return,
+            }
+        }
+        let owner = self.name_of(ctx.caller);
+        if pat.kind() == "identifier" {
+            return self.types.var(owner, self.t(pat), ty, at);
+        }
+        if pat.kind() == "tuple_struct_pattern"
+            && pat.named_child_count() == 2
+            && let (Some(t), Some(x)) = (pat.child_by_field_name("type"), pat.named_child(1))
+            && matches!(self.t(t), "Some" | "Ok")
+            && x.kind() == "identifier"
+        {
+            let ty = ty.filter(|t| t.starts_with('=')).map(|t| format!("{t}?"));
+            return self.types.var(owner, self.t(x), ty, at);
+        }
+        let mut stack = vec![pat];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "identifier" | "shorthand_field_identifier" => {
+                    self.types.var(owner.clone(), self.t(n), None, at)
+                }
+                _ => {
+                    let skip = n
+                        .child_by_field_name("type")
+                        .or_else(|| n.child_by_field_name("condition"));
+                    let mut c = n.walk();
+                    stack.extend(n.named_children(&mut c).filter(|x| Some(*x) != skip));
+                }
+            }
+        }
+    }
+
+    /// The type of an initializer: `Foo` for `Foo { … }`, else `=` and the expression.
+    fn value_type(&self, v: Node) -> Option<String> {
+        if v.kind() == "struct_expression" {
+            return v.child_by_field_name("name").map(|n| self.type_text(n));
+        }
+        let mut out = String::from("=");
+        self.simple(v, &mut out, 0)?;
+        (out.len() <= 160).then_some(out)
+    }
+
+    /// An expression of names, fields and calls, without arguments.
+    fn simple(&self, e: Node, out: &mut String, depth: u32) -> Option<()> {
+        if depth > 10 {
+            return None;
+        }
+        match e.kind() {
+            "identifier" | "self" => out.push_str(self.t(e)),
+            "scoped_identifier" => {
+                let t: String = self.t(e).split_whitespace().collect();
+                out.push_str(&crate::flow::strip_generics(&t));
+            }
+            "field_expression" => {
+                self.simple(e.child_by_field_name("value")?, out, depth + 1)?;
+                out.push('.');
+                out.push_str(self.t(e.child_by_field_name("field")?));
+            }
+            "call_expression" => {
+                let mut f = e.child_by_field_name("function")?;
+                if f.kind() == "generic_function" {
+                    f = f.child_by_field_name("function")?;
+                }
+                self.simple(f, out, depth + 1)?;
+                out.push_str("()");
+            }
+            "try_expression" => {
+                self.simple(e.named_child(0)?, out, depth + 1)?;
+                out.push('?');
+            }
+            "await_expression" | "parenthesized_expression" => {
+                self.simple(e.named_child(0)?, out, depth + 1)?;
+            }
+            "reference_expression" => {
+                self.simple(e.child_by_field_name("value")?, out, depth + 1)?
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     /// Parent and qualified name for a new item named `name`.
@@ -374,6 +538,11 @@ impl<'a> Rs<'a> {
             type_pos: false,
             mod_path: ctx.mod_path,
         };
+        if let Some(r) = n.child_by_field_name("return_type") {
+            let (owner, ty) = (self.names[idx].clone(), self.type_text(r));
+            self.types
+                .member(TypeFactKind::Returns, &owner, "", &ty, line(r));
+        }
         let mut c = n.walk();
         for (i, ch) in n.children(&mut c).enumerate() {
             if !ch.is_named() {
@@ -381,7 +550,19 @@ impl<'a> Rs<'a> {
             }
             match n.field_name_for_child(i as u32) {
                 Some("name") => {}
-                Some("parameters") => self.push_params(ch, inner, stack),
+                Some("parameters") => {
+                    let at = (line(n), end_line(n));
+                    let mut pc = ch.walk();
+                    for p in ch.named_children(&mut pc) {
+                        if let (Some(pat), Some(ty)) = (
+                            p.child_by_field_name("pattern"),
+                            p.child_by_field_name("type"),
+                        ) {
+                            self.bind(pat, Some(self.type_text(ty)), inner, at);
+                        }
+                    }
+                    self.push_params(ch, inner, stack)
+                }
                 Some("return_type") | Some("type_parameters") => stack.push((
                     ch,
                     Ctx {
@@ -541,6 +722,11 @@ impl<'a> Rs<'a> {
             Some(p) => format!("{p}.{ty}"),
             None => ty,
         };
+        if let Some(t) = n.child_by_field_name("trait") {
+            let ty = self.type_text(t);
+            self.types
+                .member(TypeFactKind::Extends, &q, "", &ty, line(n));
+        }
         let scope = self.intern(q);
         self.impl_scopes.insert(scope);
         let inner = Ctx {

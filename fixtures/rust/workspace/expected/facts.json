@@ -21,6 +21,9 @@
     ],
     "refs": [
       {"from": "Thing.make", "name": "Thing", "type_position": false, "line": 9}
+    ],
+    "types": [
+      {"kind": "returns", "owner": "Thing.make", "ty": "Self", "line": 7}
     ]
   }
 }

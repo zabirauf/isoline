@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use iso_core::cache::{DerivedKind, derived_key};
-use iso_core::{FileFacts, hash64};
+use iso_core::{FileFacts, TypeFactKind, hash64};
 use iso_index::rusqlite::Connection;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -146,6 +146,23 @@ pub fn exports_hash(f: &FileFacts) -> String {
         .filter(|s| s.exported)
         .map(|s| format!("{}|{}|{}", s.qualified_name, s.kind.as_str(), s.signature))
         .collect();
+    // Calls in other files are resolved through what types hold and functions return, and Rust
+    // items are visible without `pub`.
+    parts.extend(
+        f.symbols
+            .iter()
+            .filter(|s| !s.exported && (s.kind.is_callable() || s.kind.is_type_like()))
+            .map(|s| format!("private|{}|{}", s.qualified_name, s.kind.as_str())),
+    );
+    parts.extend(
+        f.types
+            .iter()
+            .filter(|t| t.kind != TypeFactKind::Var || t.owner.is_none())
+            .map(|t| {
+                let owner = t.owner.as_deref().unwrap_or("");
+                format!("type|{:?}|{owner}|{}|{}", t.kind, t.name, t.ty)
+            }),
+    );
     for i in &f.imports {
         if i.kind == iso_core::ImportKind::Reexport {
             let names: Vec<&str> = i.names.iter().map(|n| n.local()).collect();

@@ -2,9 +2,10 @@
 
 # Isoline
 
-A desktop app for understanding code without reading every line. Open a repo and Isoline
-shows, for any file, a reading list of function cards grouped by layer, a dependency map, and
-a step-by-step call flow, with the code one click away in a Monaco editor.
+A desktop app for understanding code without reading every line. Open a repo and Isoline shows
+what is in it and where to start, one folder at a time. From any function it draws what happens
+when it runs, across files, as a sequence, data-flow or architecture diagram. A change opens as
+chapters in reading order. The code is always one click away in a Monaco editor.
 
 Structure comes from deterministic parsing: tree-sitter, oxc_resolver and SQLite, all in Rust.
 A model is used only for one-line summaries, module names and colors, through the user's own
@@ -21,6 +22,18 @@ GitHub Copilot sign-in, and never before the user turns AI on for a repo.
   for the index's writes (under 10 ms at the 95th percentile), index threads run below normal
   priority on Windows and Linux, and the file tree reaches the UI in a packed form a fifth the
   size of plain JSON.
+- **Map:** one folder as at most 16 boxes, with the parts that use others on top. Click a link to
+  see the lines behind it; open a box to go one level down. *Start here* lists entry points.
+  Tests and other files are left out of the drawing and counted.
+- **Stories:** follow a function's calls across files as a **sequence**, **data-flow** or
+  **architecture** diagram. Fold, group, hide, reorder, rename and annotate its parts, save it,
+  or copy it as Mermaid or SVG. A saved diagram keeps your choices, not the picture, so it follows
+  the code. The calls are read from the source, not recorded from a run, and uncertain ones look
+  uncertain.
+- **Paths:** how one function, file or folder reaches another, shortest first.
+- **Changes as chapters:** a comparison or pull request cut into parts that belong together, what
+  others depend on first and tests beside what they test, each with a small call diagram, its
+  diffs, and a count of what you have read.
 - **Three views per file**, from the prototype: function cards (summary, algorithm steps,
   notes, calls, imports, callers, code on demand), the dependency map (layers by longest call
   path, entry points left, external imports right, focus and transitive impact), and the call
@@ -34,8 +47,8 @@ GitHub Copilot sign-in, and never before the user turns AI on for a repo.
   indexers (rust-analyzer, scip-typescript, scip-python) upgrade edges when installed.
 - **Modules and colors**: the source tree is clustered into modules from directories and the
   import graph, colored, and renamable. Files and folders in the tree carry their module's
-  color, and selecting a module on the repo page cuts the file tree down to its files. The
-  module map puts each import cycle in one column and keeps panning to a bitmap move, so a
+  color. The module map is under the repo's name, *Languages and modules*; selecting a module
+  there cuts the file tree down to its files. The map puts each import cycle in one column and keeps panning to a bitmap move, so a
   100k-file repo with tens of thousands of module links stays smooth.
 - **Compare and pull requests**: any two revisions, the working tree, or a GitHub pull request,
   in the map's terms: the change by module, module links and packages that appear or go
@@ -98,7 +111,7 @@ nix profile install github:zabirauf/isoline      # or add overlays.default to yo
 | `fixtures/` | Small repos per language with hand-written expected output |
 | `eval/` | Validation repo list and results per round |
 
-Contracts between the parts are in `CONTRACTS.md`. The build brief, design system and
+Why the app works this way is in `docs/DESIGN.md`. Contracts between the parts are in `CONTRACTS.md`. The build brief, design system and
 prototype are in `docs/handoff/`. Status against the plan is in `docs/STATUS.md`; validation
 results are in `docs/EVAL.md`.
 
@@ -127,6 +140,10 @@ Headless:
 cargo run --release -p iso-cli -- -r /path/to/repo index          # index, print the report
 cargo run --release -p iso-cli -- -r /path/to/repo file src/a.ts  # the file view as JSON
 cargo run --release -p iso-cli -- -r /path/to/repo flow src/a.ts  # call flow, analyze.js shape
+cargo run --release -p iso-cli -- -r /path/to/repo scope src      # one folder of the map
+cargo run --release -p iso-cli -- -r /path/to/repo story src/a.ts run --depth 3
+cargo run --release -p iso-cli -- -r /path/to/repo paths src/a.ts#run src/db
+cargo run --release -p iso-cli -- -r /path/to/repo chapters main  # a change, in reading order
 cargo run --release -p iso-cli -- -r /path/to/repo bench          # the performance targets
 cargo run --release -p iso-cli -- eval --round round-3            # the validation loop
 cargo run --release -p iso-cli -- serve                           # UI + engine on 127.0.0.1:7777

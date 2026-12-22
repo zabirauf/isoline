@@ -68,6 +68,38 @@ enum Cmd {
     },
     /// Modules and the edges between them.
     Modules,
+    /// The parts of one folder and how they use each other.
+    Scope {
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Where a reader can start.
+    EntryPoints {
+        #[arg(default_value = "")]
+        path: String,
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+    },
+    /// A function's calls followed across files.
+    Story {
+        path: String,
+        unit: String,
+        #[arg(long, default_value_t = 2)]
+        depth: u32,
+    },
+    /// Call paths between two places: `path` or `path#qualified_name`.
+    Paths {
+        from: String,
+        to: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+    /// Compare two revisions and print the chapters.
+    Chapters {
+        base: String,
+        #[arg(default_value = "worktree")]
+        head: String,
+    },
     /// Repo summary.
     Summary,
     /// Git state: branch, upstream, changed files.
@@ -210,6 +242,20 @@ fn main() -> Result<()> {
                     print(&eng.impact(id, transitive)?, cli.pretty)
                 }
                 Cmd::Modules => print(&eng.module_map()?, cli.pretty),
+                Cmd::Scope { path } => print(&eng.scope(&path)?, cli.pretty),
+                Cmd::EntryPoints { path, limit } => {
+                    print(&eng.entry_points(&path, limit)?, cli.pretty)
+                }
+                Cmd::Story { path, unit, depth } => {
+                    print(&eng.story(&path, &unit, depth)?, cli.pretty)
+                }
+                Cmd::Paths { from, to, limit } => {
+                    print(&eng.find_paths(&from, &to, limit)?, cli.pretty)
+                }
+                Cmd::Chapters { base, head } => print(
+                    &eng.change_story(&eng.compare(&base, &head, true, None)?)?,
+                    cli.pretty,
+                ),
                 Cmd::Summary => print(&eng.summary()?, cli.pretty),
                 Cmd::GitStatus => print(&eng.git_status()?, cli.pretty),
                 Cmd::GitRefs => print(&eng.git_refs()?, cli.pretty),

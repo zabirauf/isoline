@@ -45,6 +45,8 @@ export interface WorkbenchProps {
   restore?: WorkbenchLocation | null;
   restoreNonce?: number;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
+  /** Follow a function's calls across files. */
+  onOpenStory(path: string, unit: string): void;
   /** Record the current location before an in-file go to definition. */
   onPushHistory(): void;
   /** Lets the app read the current location when it records history. */
@@ -61,7 +63,7 @@ type Mode = "map" | "flow";
 
 const usePrefs = () => useSyncExternalStore(subscribePrefs, getPrefs);
 
-export function Workbench({ view, focusName, focusLine, focusNonce, restore, restoreNonce, onOpenFile, onPushHistory, registerLocation, onOpenAi, ai, onSummarize }: WorkbenchProps) {
+export function Workbench({ view, focusName, focusLine, focusNonce, restore, restoreNonce, onOpenFile, onOpenStory, onPushHistory, registerLocation, onOpenAi, ai, onSummarize }: WorkbenchProps) {
   const path = view.path;
   const cards = view.functions;
   const prefs = usePrefs();
@@ -583,6 +585,7 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
                       onTarget={onTarget}
                       onPreview={onPreview}
                       onOpenFile={openFileCb}
+                      onOpenStory={onOpenStory}
                     />
                   ))}
                 </section>

@@ -32,6 +32,13 @@ import type { AiConfig } from "./bindings/AiConfig";
 import type { AiConfigUpdate } from "./bindings/AiConfigUpdate";
 import type { AiRequestRow } from "./bindings/AiRequestRow";
 import type { AiRequestDetail } from "./bindings/AiRequestDetail";
+import type { ScopeView } from "./bindings/ScopeView";
+import type { LinkEvidence } from "./bindings/LinkEvidence";
+import type { EntryPoint } from "./bindings/EntryPoint";
+import type { Story } from "./bindings/Story";
+import type { PathSearch } from "./bindings/PathSearch";
+import type { ChangeStory } from "./bindings/ChangeStory";
+import type { Diagram } from "./bindings/Diagram";
 import { traceCall } from "../lib/devlog";
 
 export interface AiJobDone {
@@ -152,6 +159,15 @@ export interface Backend {
   getModuleMap(): Promise<ModuleMap>;
   /** The last architecture overview, or null. Never calls a model. */
   getArchitecture(): Promise<Architecture | null>;
+  getScope(path: string): Promise<ScopeView>;
+  getScopeLink(path: string, from: string, to: string): Promise<LinkEvidence[]>;
+  getEntryPoints(path: string, limit?: number): Promise<EntryPoint[]>;
+  getStory(path: string, unit: string, depth?: number): Promise<Story>;
+  findPaths(from: string, to: string, limit?: number): Promise<PathSearch>;
+  changeStory(comparison: Comparison): Promise<ChangeStory>;
+  diagrams(): Promise<Diagram[]>;
+  saveDiagram(diagram: Diagram): Promise<Diagram[]>;
+  deleteDiagram(id: string): Promise<Diagram[]>;
   search(query: string, limit?: number): Promise<SearchHit[]>;
   aiStatus(): Promise<AiStatus>;
   aiSignIn(): Promise<AiStatus>;
@@ -220,6 +236,15 @@ async function createTauriBackend(): Promise<Backend> {
     getImpact: (symbol, transitive) => call("get_impact", { symbol, transitive }),
     getModuleMap: () => call("get_module_map"),
     getArchitecture: () => call("get_architecture"),
+    getScope: (path) => call("get_scope", { path }),
+    getScopeLink: (path, from, to) => call("get_scope_link", { path, from, to }),
+    getEntryPoints: (path, limit) => call("get_entry_points", { path, limit: limit ?? null }),
+    getStory: (path, unit, depth) => call("get_story", { path, unit, depth: depth ?? null }),
+    findPaths: (from, to, limit) => call("find_paths", { from, to, limit: limit ?? null }),
+    changeStory: (comparison) => call("change_story", { comparison }),
+    diagrams: () => call("diagrams"),
+    saveDiagram: (diagram) => call("diagram_save", { diagram }),
+    deleteDiagram: (id) => call("diagram_delete", { id }),
     search: (query, limit) => call("search", { query, limit: limit ?? null }),
     aiStatus: () => call("ai_status"),
     aiSignIn: () => call("ai_sign_in"),
@@ -301,6 +326,15 @@ function createHttpBackend(): Backend {
     getFlow: (path, unit) => call("get_flow", { path, unit }),
     getSource: (path, start, end) => call("get_source", { path, start: start ?? null, end: end ?? null }),
     getArchitecture: () => call("get_architecture"),
+    getScope: (path) => call("get_scope", { path }),
+    getScopeLink: (path, from, to) => call("get_scope_link", { path, from, to }),
+    getEntryPoints: (path, limit) => call("get_entry_points", { path, limit: limit ?? null }),
+    getStory: (path, unit, depth) => call("get_story", { path, unit, depth: depth ?? null }),
+    findPaths: (from, to, limit) => call("find_paths", { from, to, limit: limit ?? null }),
+    changeStory: (comparison) => call("change_story", { comparison }),
+    diagrams: () => call("diagrams"),
+    saveDiagram: (diagram) => call("diagram_save", { diagram }),
+    deleteDiagram: (id) => call("diagram_delete", { id }),
     getImpact: (symbol, transitive) => call("get_impact", { symbol, transitive }),
     getModuleMap: () => call("get_module_map"),
     search: (query, limit) => call("search", { query, limit: limit ?? null }),
@@ -411,6 +445,15 @@ export const api = {
   getImpact: async (symbol: string, transitive: boolean) => (await backend()).getImpact(symbol, transitive),
   getModuleMap: async () => (await backend()).getModuleMap(),
   getArchitecture: async () => (await backend()).getArchitecture(),
+  getScope: async (path: string) => (await backend()).getScope(path),
+  getScopeLink: async (path: string, from: string, to: string) => (await backend()).getScopeLink(path, from, to),
+  getEntryPoints: async (path: string, limit?: number) => (await backend()).getEntryPoints(path, limit),
+  getStory: async (path: string, unit: string, depth?: number) => (await backend()).getStory(path, unit, depth),
+  findPaths: async (from: string, to: string, limit?: number) => (await backend()).findPaths(from, to, limit),
+  changeStory: async (comparison: Comparison) => (await backend()).changeStory(comparison),
+  diagrams: async () => (await backend()).diagrams(),
+  saveDiagram: async (diagram: Diagram) => (await backend()).saveDiagram(diagram),
+  deleteDiagram: async (id: string) => (await backend()).deleteDiagram(id),
   search: async (query: string, limit?: number) => (await backend()).search(query, limit),
   aiStatus: async () => (await backend()).aiStatus(),
   aiSignIn: async () => (await backend()).aiSignIn(),

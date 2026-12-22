@@ -171,6 +171,14 @@ Payload types are in `crates/iso-core/src/ipc.rs`; TypeScript bindings are gener
 | `git_prs` | | `PullRequests` (`available: false` and a `message` without `gh`) | |
 | `compare` | `base`, `head`, `threeDot`, `pr?` | `Comparison` | `packages`: packages that changed files start or stop importing, with how many unchanged files import them. |
 | `compare_file` | `base`, `head`, `path`, `oldPath?` | `FileDiffText` | |
+| `get_scope` | `path` ("" for the repo) | `ScopeView` | One folder as boxes in rows, users on top, with the links between them. Chains of single folders are skipped, so `ScopeView.path` can be deeper than `path`. |
+| `get_scope_link` | `path`, `from`, `to` (box ids) | `LinkEvidence[]` | The imports and calls behind one link. |
+| `get_entry_points` | `path`, `limit?` (12) | `EntryPoint[]` | Where a reader can start, under one folder. |
+| `get_story` | `path`, `unit`, `depth?` (2) | `Story` | One function's calls in order, followed across files. The sequence, data-flow and architecture drawings all come from it. |
+| `find_paths` | `from`, `to`, `limit?` (5) | `PathSearch` | How one place reaches another through calls, shortest first. |
+| `change_story` | `comparison` (as `compare` returned it) | `ChangeStory` | The change as chapters in reading order. |
+| `diagrams` | | `Diagram[]` | Saved diagrams of this repo. |
+| `diagram_save` / `diagram_delete` | `diagram` / `id` | `Diagram[]` | The list after the change. |
 
 `tree_changed` (no payload) fires when the set of files changes: right after the first walk
 lists a new repo's files as pending, long before parsing ends, and when files are added or
@@ -181,6 +189,13 @@ for uncommitted changes, and `pr` (a pull request number, through `gh`) replaces
 `threeDot` the base side is the merge base of the two, as a pull request shows it. Nothing is
 checked out: both sides are read with `git cat-file --batch` and parsed with the index's
 extractors. `compare_file` takes the resolved `Comparison.base.sha` and `head.sha`.
+
+None of the map, story, path and chapter commands calls a model: every box and arrow comes from
+the index. What a view leaves out (tests, built-ins, calls with no known target) is counted in
+its payload, and the UI shows the count. A story lists *possible* calls read from the source, not
+a recorded run. `Diagram.state` is the UI's own JSON (depth, grouping, folds, names, notes); the
+engine stores it without reading it, in `diagrams.json` next to the repo's index. The design
+behind these commands is in `docs/DESIGN.md`.
 
 `get_flow` takes a path and a unit id (`fn`, `Class.method`, `factory.method`) rather than a
 `SymbolId`, because controller methods are units but not symbols.

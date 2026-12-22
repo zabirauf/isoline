@@ -913,70 +913,103 @@ impl Engine {
         Ok(root)
     }
 
-    /// Symbols and files matching a query.
+    /// Symbols and files for what was typed, the most used first.
+    ///
+    /// Several words may each match the name or the path (`telegram dispatch` finds
+    /// `runTelegramDispatchTurn`, `telegram config` a config type in the Telegram folder). A hit
+    /// counts for how well its name matches, then for how much it is used: every call or type
+    /// use of a symbol, every importer of a file. Tests, fixtures, examples and generated code
+    /// come after the program's own code.
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let q = q.trim();
-        if q.is_empty() {
+        let words: Vec<String> = q
+            .split_whitespace()
+            .take(4)
+            .map(str::to_lowercase)
+            .collect();
+        if words.is_empty() {
             return Ok(Vec::new());
         }
-        let mut hits: Vec<SearchHit> = self
+        let symbols = self
             .index
-            .read(|c| iso_index::search_symbols(c, q, limit))?
+            .read(|c| iso_index::search_symbols(c, &words, SEARCH_CAP))?;
+        let mut hits: Vec<SearchHit> = symbols
             .into_iter()
-            .map(|(s, path)| {
-                let score = if s.name.eq_ignore_ascii_case(q) {
-                    3.0
-                } else if s.name.to_lowercase().starts_with(&q.to_lowercase()) {
-                    2.0
-                } else {
-                    1.0
-                } + if s.exported { 0.25 } else { 0.0 };
+            .map(|s| {
+                let (name, path) = (s.name.to_lowercase(), s.path.to_lowercase());
+                let fit: f32 = words.iter().map(|w| name_fit(&s.name, &name, w)).sum();
+                let fit = fit / words.len() as f32;
+                // The words one after the other, as typed: `telegram dispatch` in
+                // `runTelegramDispatchTurn`.
+                let together = words.len() > 1 && name.contains(&words.concat());
+                // A test file, or a test inside a Rust source file.
+                let aside = crate::story::rank::is_aside(&path)
+                    || crate::story::is_test(&s.path, &s.qualified_name);
+                // Uses count in full for a name that is the word, and for half when the word
+                // is only somewhere inside it.
+                let score = fit
+                    + if together { 0.5 } else { 0.0 }
+                    + USE_WEIGHT * (1.0 + s.uses as f32).ln() * fit / 4.0
+                    + if s.exported { 0.25 } else { 0.0 }
+                    - if aside { ASIDE } else { 0.0 }
+                    // Among equals: the shorter name, then the shallower file.
+                    - 0.002 * name.len() as f32
+                    - 0.001 * path.len() as f32;
                 SearchHit {
                     kind: SearchKind::Symbol,
                     name: s.qualified_name,
-                    path,
+                    path: s.path,
                     line: Some(s.start_line),
                     symbol_kind: Some(s.kind),
                     score,
                 }
             })
             .collect();
-        let ql = q.to_lowercase();
-        let files = self.index.read(|c| iso_index::search_paths(c, q, limit))?;
-        let mut fh: Vec<SearchHit> = files
-            .iter()
-            .filter_map(|path| {
-                let pl = path.to_lowercase();
-                let name = pl.rsplit('/').next().unwrap_or(&pl);
-                let score = if name == ql {
-                    3.5
-                } else if name.starts_with(&ql) {
-                    2.5
-                } else if name.contains(&ql) {
-                    1.5
-                } else if pl.contains(&ql) {
-                    0.8
-                } else {
-                    return None;
-                };
-                Some(SearchHit {
-                    kind: SearchKind::File,
-                    name: path.rsplit('/').next().unwrap_or(path).to_string(),
-                    path: path.clone(),
-                    line: None,
-                    symbol_kind: None,
-                    score,
+        let files = self
+            .index
+            .read(|c| iso_index::search_paths(c, &words, limit * 4))?;
+        hits.extend(files.into_iter().map(|(path, importers)| {
+            let low = path.to_lowercase();
+            let name = low.rsplit('/').next().unwrap_or(&low);
+            let stem = name.split('.').next().unwrap_or(name);
+            let fit: f32 = words
+                .iter()
+                .map(|w| {
+                    if name == w || stem == w || low == *w {
+                        3.5
+                    } else if name.starts_with(w.as_str()) {
+                        2.5
+                    } else if name.contains(w.as_str()) {
+                        1.5
+                    } else if low.starts_with(w.as_str()) {
+                        // A path typed from its start.
+                        1.2
+                    } else {
+                        0.8
+                    }
                 })
-            })
-            .collect();
-        fh.sort_by(|a, b| {
+                .sum();
+            let score = fit / words.len() as f32 + USE_WEIGHT * (1.0 + importers as f32).ln()
+                - if crate::story::rank::is_aside(&low) {
+                    ASIDE
+                } else {
+                    0.0
+                }
+                - 0.001 * low.len() as f32;
+            SearchHit {
+                kind: SearchKind::File,
+                name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+                path,
+                line: None,
+                symbol_kind: None,
+                score,
+            }
+        }));
+        hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then(a.path.len().cmp(&b.path.len()))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
         });
-        fh.truncate(limit);
-        hits.extend(fh);
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         Ok(hits)
     }
@@ -1216,6 +1249,63 @@ pub fn pack_tree(root: &TreeNode) -> iso_core::ipc::TreePacked {
     }
     walk(root, 0, &mut p, &mut langs, &mut mods);
     p
+}
+
+/// Symbols one search reads from the index before it ranks them.
+const SEARCH_CAP: usize = 20_000;
+/// What uses add to a hit's score, per natural log: 100 uses add 2 to a name that is the
+/// word, as much as the step from a name that only contains it.
+const USE_WEIGHT: f32 = 0.45;
+/// What a test, fixture, example or generated file loses.
+const ASIDE: f32 = 2.5;
+
+/// How well a name matches one word of a search, 1 to 4. A name is read as its parts
+/// (`OpenClawConfig`: open, claw, config; `run_dispatch`: run, dispatch).
+///
+/// - 4: the name is the word
+/// - 3.25 and 3: the word is the first part, or another whole part (`config` in
+///   `OpenClawConfig`)
+/// - 2.75 and 2.25: the word starts the name, or another part (`main` in `maintain`)
+/// - 2: the word is somewhere inside
+/// - 1: only the path has it
+///
+/// `low` is `name` in lower case, as `word` is.
+fn name_fit(name: &str, low: &str, word: &str) -> f32 {
+    if low == word {
+        return 4.0;
+    }
+    // Where one part of a name ends and the next begins.
+    let seam = |before: Option<char>, after: Option<char>| match (before, after) {
+        (Some(b), Some(a)) => {
+            !b.is_alphanumeric()
+                || !a.is_alphanumeric()
+                || (b.is_lowercase() && a.is_uppercase())
+                || (b.is_numeric() != a.is_numeric())
+        }
+        _ => true,
+    };
+    let (mut at, mut best) = (0, 1.0f32);
+    while let Some(i) = low.get(at..).and_then(|rest| rest.find(word)) {
+        let (i, end) = (at + i, at + i + word.len());
+        // Lower case can change a name's length in bytes; then only "inside" is known.
+        let fit = match (name.get(..i), name.get(i..end), name.get(end..)) {
+            (Some(head), Some(_), Some(tail)) if name.len() == low.len() => {
+                let starts = seam(head.chars().next_back(), name[i..].chars().next());
+                let ends = seam(name[..end].chars().next_back(), tail.chars().next());
+                match (starts, ends, i == 0) {
+                    (true, true, true) => 3.25,
+                    (true, true, false) => 3.0,
+                    (true, false, true) => 2.75,
+                    (true, false, false) => 2.25,
+                    _ => 2.0,
+                }
+            }
+            _ => 2.0,
+        };
+        best = best.max(fit);
+        at = i + low[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    best
 }
 
 #[cfg(test)]

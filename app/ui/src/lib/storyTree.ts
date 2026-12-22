@@ -65,12 +65,14 @@ export function callRef(it: CallItem): string {
   return `?:${it.label}`;
 }
 
-/** How sure the index is of a call's target. Without a type checker most calls between files are
- *  matched by name and import, which is rarely wrong; a method matched by its name alone can be. */
+/** How sure the index is of a call's target. `exact`: in the same file, or confirmed by a precise
+ *  indexer. `import`: followed through an import or the declared type of the receiver, which is as
+ *  sure as reading the code gets, and drawn like `exact`. `name`: real doubt, drawn dashed: the
+ *  call goes through an interface or a trait, so the code that runs can be any implementation. */
 export type Match = "exact" | "import" | "name";
 export function matchOf(c: SCall): Match {
   if (!c.target || c.item.confidence === "exact") return "exact";
-  return c.item.confidence === "inferred" || /\w\s*(\.|->)\s*\w/.test(c.item.label) ? "name" : "import";
+  return c.item.confidence === "inferred" ? "name" : "import";
 }
 
 /** A call as written, without its arguments and line breaks: `st.query_row(…).optional`. */
@@ -105,6 +107,7 @@ export function buildTree(story: Story, splices: ReadonlyMap<string, Story> = ne
     children: story.items,
     more: false,
     recursive: false,
+    importance: 100,
   };
   let trimmed = 0;
   const root: SCall = { t: "call", key: ROOT, ref: targetId(story.root), item: rootItem, target: story.root, parent: null, depth: 0, children: [], more: false };

@@ -384,25 +384,71 @@ pub fn exported_symbols(conn: &Connection, file_id: FileId) -> Result<Vec<Symbol
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Symbols whose name contains `q` (case-insensitive), best matches first.
-pub fn search_symbols(
-    conn: &Connection,
-    q: &str,
-    limit: usize,
-) -> Result<Vec<(SymbolRow, String)>> {
-    let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-    let mut st = conn.prepare_cached(
-        "SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported,
-                s.is_async, s.parent, s.body_hash, f.path
+/// A symbol a search found, with what ranks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolHit {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub start_line: u32,
+    pub exported: bool,
+    pub path: String,
+    /// Calls and type uses that lead to it.
+    pub uses: u32,
+}
+
+fn like(word: &str, prefix: bool) -> String {
+    let esc = word
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    if prefix {
+        format!("{esc}%")
+    } else {
+        format!("%{esc}%")
+    }
+}
+
+/// Symbols for a search of one or several words, in no order, at most `cap`: one of the words
+/// is in the name, and each of the others is in the name or in the path. Case does not count.
+/// A search of one or two letters finds only the names that start with them.
+pub fn search_symbols(conn: &Connection, words: &[String], cap: usize) -> Result<Vec<SymbolHit>> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let short = words.iter().map(|w| w.chars().count()).sum::<usize>() < 3;
+    let n = words.len();
+    let in_name: Vec<String> = (1..=n)
+        .map(|i| format!("s.name LIKE ?{i} ESCAPE '\\'"))
+        .collect();
+    let each: Vec<String> = (1..=n)
+        .map(|i| format!("(s.name LIKE ?{i} ESCAPE '\\' OR f.path LIKE ?{i} ESCAPE '\\')"))
+        .collect();
+    let sql = format!(
+        "SELECT s.name, s.qualified_name, s.kind, s.start_line, s.exported, f.path,
+                (SELECT COUNT(*) FROM edges e WHERE e.to_symbol = s.id)
          FROM symbols s JOIN files f ON f.id = s.file_id
-         WHERE s.name LIKE ?1 ESCAPE '\\' AND s.kind NOT IN ('selector', 'field', 'variable')
-         ORDER BY (s.name = ?2 COLLATE NOCASE) DESC, (s.name LIKE ?3 ESCAPE '\\') DESC, s.exported DESC, length(s.name), s.name
-         LIMIT ?4",
-    )?;
-    let prefix = format!("{}%", q.replace('%', "\\%").replace('_', "\\_"));
+         WHERE ({}) AND {} AND s.kind NOT IN ('selector', 'field', 'variable')
+         LIMIT ?{}",
+        in_name.join(" OR "),
+        each.join(" AND "),
+        n + 1
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let mut args: Vec<rusqlite::types::Value> =
+        words.iter().map(|w| like(w, short).into()).collect();
+    args.push((cap as i64).into());
     let rows = st
-        .query_map(params![like, q, prefix, limit as i64], |r| {
-            Ok((sym_row(r)?, r.get::<_, String>(13)?))
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok(SymbolHit {
+                name: r.get(0)?,
+                qualified_name: r.get(1)?,
+                kind: SymbolKind::parse(&r.get::<_, String>(2)?),
+                start_line: r.get(3)?,
+                exported: r.get::<_, i64>(4)? != 0,
+                path: r.get(5)?,
+                uses: r.get(6)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
@@ -912,23 +958,48 @@ pub fn file_paths(
     Ok(out)
 }
 
-/// Paths containing `q` (case-insensitive), file-name matches first.
-pub fn search_paths(conn: &Connection, q: &str, limit: usize) -> Result<Vec<String>> {
-    let esc = q
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    let mut st = conn.prepare_cached(
-        "SELECT path FROM files WHERE path LIKE ?1 ESCAPE '\\'
-         ORDER BY (path LIKE ?2 ESCAPE '\\') DESC, length(path) LIMIT ?3",
-    )?;
+/// Paths that contain every word (case does not count), with the number of files that import
+/// each. Paths that start with the first word come first, then those where it starts a file or
+/// folder name, then the shortest.
+pub fn search_paths(
+    conn: &Connection,
+    words: &[String],
+    limit: usize,
+) -> Result<Vec<(String, u32)>> {
+    let Some(first) = words.first() else {
+        return Ok(Vec::new());
+    };
+    let n = words.len();
+    let each: Vec<String> = (1..=n)
+        .map(|i| format!("path LIKE ?{i} ESCAPE '\\'"))
+        .collect();
+    let sql = format!(
+        "SELECT id, path FROM files WHERE {}
+         ORDER BY (path LIKE ?{} ESCAPE '\\') DESC, (path LIKE ?{} ESCAPE '\\') DESC, length(path)
+         LIMIT ?{}",
+        each.join(" AND "),
+        n + 1,
+        n + 2,
+        n + 3
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let mut args: Vec<rusqlite::types::Value> =
+        words.iter().map(|w| like(w, false).into()).collect();
+    args.push(like(first, true).into());
+    args.push(format!("%/{}", like(first, true)).into());
+    args.push((limit as i64).into());
     let rows = st
-        .query_map(
-            params![format!("%{esc}%"), format!("%/{esc}%"), (limit * 4) as i64],
-            |r| r.get::<_, String>(0),
-        )?
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let mut importers =
+        conn.prepare_cached("SELECT COUNT(*) FROM imports WHERE resolved_file_id = ?1")?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, path) in rows {
+        out.push((path, importers.query_row([id], |r| r.get(0))?));
+    }
+    Ok(out)
 }
 
 /// Outgoing edges of every symbol in a file.
@@ -1336,7 +1407,17 @@ mod tests {
                 SymbolId::new("a.ts", "run", SymbolKind::Function)
             );
             assert_eq!(importers_of(c, b.id)?, vec![(a.id, 1)]);
-            assert_eq!(search_symbols(c, "ru", 5)?.len(), 1);
+            let hits = search_symbols(c, &["ru".to_string()], 5)?;
+            assert_eq!((hits.len(), hits[0].path.as_str()), (1, "a.ts"));
+            // Every word has to be in the name or the path, and one of them in the name.
+            let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+            assert_eq!(search_symbols(c, &words(&["run", "a.ts"]), 5)?.len(), 1);
+            assert!(search_symbols(c, &words(&["run", "b.ts"]), 5)?.is_empty());
+            assert!(search_symbols(c, &words(&["a.ts"]), 5)?.is_empty());
+            assert_eq!(
+                search_paths(c, &words(&["b"]), 5)?,
+                [("b.ts".to_string(), 1)]
+            );
             Ok(())
         })
         .unwrap();

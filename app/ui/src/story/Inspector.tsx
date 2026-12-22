@@ -122,7 +122,7 @@ function CallInfo(p: InspectorProps & { s: Extract<Subject, { t: "call" }>; call
           )}
         </p>
       )}
-      {t && matchOf(call) !== "exact" && <p className="st-doc muted">{matchOf(call) === "name" ? "Matched by the method's name alone, so it could be another one with the same name." : "Matched by its name and the imports, not by a type checker."}</p>}
+      {t && matchOf(call) === "name" && <p className="st-doc muted">Called through an interface or a trait, so the code that runs can be any of its implementations.</p>}
       <div className="row-btns">
         {t && (
           <button type="button" className="iso-btn" onClick={() => p.onOpenFile(t.path, { line: t.start, symbol: t.name })}>
@@ -268,7 +268,7 @@ function LinkInfo(p: InspectorProps & { s: Extract<Subject, { t: "link" }> }) {
         {p.name(s.from)} <span className="muted">calls</span> {p.name(s.to)}
       </h2>
       <p className="st-doc">
-        {plural(s.calls.length, "call")}, in the order they can happen.{likely ? ` ${likely} matched by name alone.` : ""}
+        {plural(s.calls.length, "call")}, in the order they can happen.{likely ? ` ${likely} through an interface or a trait.` : ""}
       </p>
     </>
   );

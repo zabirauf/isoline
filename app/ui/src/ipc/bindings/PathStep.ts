@@ -6,4 +6,12 @@ export type PathStep = { target: StoryTarget,
 /**
  * Line of the call to this step in the step before it (0 for the first).
  */
-callLine: number, confidence: Confidence, };
+callLine: number, 
+/**
+ * `inferred` when the call goes through an interface or a trait.
+ */
+confidence: Confidence, 
+/**
+ * Functions outside tests that call this one, counted over its first 100 calls.
+ */
+callers: number, };

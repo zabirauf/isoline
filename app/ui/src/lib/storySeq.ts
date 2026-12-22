@@ -15,7 +15,7 @@ export type RowKind =
   | "self"
   /** A call whose target the index does not know. */
   | "lost"
-  /** Several quiet calls (internal or unknown) folded into one row. */
+  /** Calls folded into one row: the smaller ones, or internal and unknown ones. */
   | "steps"
   | "frame"
   | "section"
@@ -69,9 +69,9 @@ export interface Counts {
   closed: number;
   hiddenCalls: number;
   hiddenParts: number;
-  /** Matched by name and import. */
-  imported: number;
-  /** Matched by a method's name alone. */
+  /** Folded because other calls of their function matter more. */
+  smaller: number;
+  /** Through an interface or a trait: the code that runs can be any implementation. */
   likely: number;
 }
 
@@ -90,16 +90,20 @@ export interface SeqOptions {
   /** Participants already on screen, in order: new ones go after them. */
   known?: string[];
   showHidden?: boolean;
+  /** The calls that matter (`mainCalls`): the others are folded in place. Null shows every call. */
+  main?: ReadonlySet<string> | null;
 }
 
 /** Whether a call shows what happens inside it. */
-export function isOpen(c: SCall, choices: Choices, levels: number, grouping: Grouping): boolean {
+export function isOpen(c: SCall, choices: Choices, levels: number, grouping: Grouping, main: ReadonlySet<string> | null = null): boolean {
   if (c.key === ROOT) return true;
   if (!canOpen(c) || !c.children.length) return false;
   const byHand = choices.open[c.key];
   if (byHand !== undefined) return byHand;
   const to = partOfCall(c, grouping);
   if (to && choices.foldedParts.includes(to)) return false;
+  // A smaller call shows what is inside it when the reader asks.
+  if (main && !main.has(c.key)) return false;
   return c.depth < levels;
 }
 
@@ -187,9 +191,10 @@ type Unit = { u: "one"; n: SCall } | { u: "run"; calls: SCall[]; quiet: boolean;
 
 export function sequence(o: SeqOptions): Sequence {
   const { tree, choices, grouping, levels, foldSteps, showHidden = false } = o;
+  const main = o.main ?? null;
   const hidden = new Set(choices.hidden);
   const hiddenParts = new Set(choices.hiddenParts);
-  const counts: Counts = { shown: 0, folded: 0, unknown: 0, packages: 0, closed: 0, hiddenCalls: hidden.size, hiddenParts: hiddenParts.size, imported: 0, likely: 0 };
+  const counts: Counts = { shown: 0, folded: 0, unknown: 0, packages: 0, closed: 0, hiddenCalls: hidden.size, hiddenParts: hiddenParts.size, smaller: 0, likely: 0 };
   const rows: Row[] = [];
   const seen: string[] = [];
   const see = (id: string) => void (seen.includes(id) || seen.push(id));
@@ -203,7 +208,7 @@ export function sequence(o: SeqOptions): Sequence {
     return c.item.resolution === "external" && choices.packages === "none";
   };
   const gone = (c: SCall) => dropped(c) && !(showHidden && !(c.item.resolution === "external" && choices.packages === "none"));
-  const open = (c: SCall) => isOpen(c, choices, levels, grouping);
+  const open = (c: SCall) => isOpen(c, choices, levels, grouping, main);
 
   // Does anything the reader can see inside `nodes` leave the participant?
   const leaves = (nodes: SNode[], at: string): boolean =>
@@ -215,7 +220,9 @@ export function sequence(o: SeqOptions): Sequence {
     });
   // A call the reader wrote a note on keeps its own row, or the note would vanish into a fold.
   const noted = (c: SCall) => choices.notes[c.key] !== undefined;
-  const quietCall = (c: SCall, at: string) => !noted(c) && ((c.item.resolution === "unknown" && !c.target) || (to(c) === at && !(open(c) && leaves(c.children, at))));
+  // With the calls that matter picked, everything else is quiet and nothing else is: a call that
+  // matters is drawn also when it stays inside its participant or has no known target.
+  const quietCall = (c: SCall, at: string) => !noted(c) && (main ? !main.has(c.key) : (c.item.resolution === "unknown" && !c.target) || (to(c) === at && !(open(c) && leaves(c.children, at))));
   const quietNode = (n: SNode, at: string): boolean => {
     if (n.t === "exit") return endsOnError(n);
     if (n.t === "call") return gone(n) || quietCall(n, at);
@@ -245,7 +252,9 @@ export function sequence(o: SeqOptions): Sequence {
         while (j < nodes.length && quietNode(nodes[j], at)) run.push(nodes[j++]);
         const calls = directCalls(run).filter((c) => !gone(c));
         const runOpen = calls.length > 0 && choices.open[RUN + calls[0].key] === true;
-        if (foldSteps && calls.length > 1 && !runOpen) out.push({ u: "run", calls, quiet: true, fails: run.some((x) => x.t === "exit") });
+        // One smaller call is folded too, or every other row would be one.
+        const fold = main ? calls.length > 0 : foldSteps && calls.length > 1;
+        if (fold && !runOpen) out.push({ u: "run", calls, quiet: true, fails: run.some((x) => x.t === "exit") });
         else for (const x of run) pushOne(x);
         i = j;
         continue;
@@ -330,9 +339,7 @@ export function sequence(o: SeqOptions): Sequence {
     counts.shown++;
     if (c.item.resolution === "unknown") counts.unknown++;
     else if (c.item.resolution === "external") counts.packages++;
-    const m = matchOf(c);
-    if (m === "name") counts.likely++;
-    else if (m === "import") counts.imported++;
+    if (matchOf(c) === "name") counts.likely++;
   };
 
   const emit = (nodes: SNode[], at: string, depth: number, nest: number) => {
@@ -354,14 +361,17 @@ export function sequence(o: SeqOptions): Sequence {
       }
       if (x.u === "run") {
         x.calls.forEach(count);
+        // What a folded call does inside is not drawn either: it is counted with the closed calls.
+        for (const c of x.calls) counts.closed += closedCalls(c);
         const first = x.calls[0];
         const names = [...new Set(x.calls.map((c) => shortCall(c)))];
         if (x.quiet) {
           const unknown = x.calls.filter((c) => c.item.resolution === "unknown").length;
           const internal = x.calls.length - unknown;
           counts.folded += x.calls.length;
-          const words = [internal ? `${internal} internal ${internal === 1 ? "step" : "steps"}` : "", unknown ? `${unknown} unknown ${unknown === 1 ? "call" : "calls"}` : ""].filter(Boolean).join(", ");
-          last = row({ id: RUN + first.key, k: "steps", from: at, to: at, text: words, sub: names.join(", "), call: first, calls: x.calls, line: first.item.line, openable: true, inside: x.calls.length, fails: x.fails, tone: internal ? "method" : "plain" }, depth, nest);
+          if (main) counts.smaller += x.calls.length;
+          const words = main ? `${x.calls.length} smaller ${x.calls.length === 1 ? "call" : "calls"}` : [internal ? `${internal} internal ${internal === 1 ? "step" : "steps"}` : "", unknown ? `${unknown} unknown ${unknown === 1 ? "call" : "calls"}` : ""].filter(Boolean).join(", ");
+          last = row({ id: RUN + first.key, k: "steps", from: at, to: at, text: words, sub: names.join(", "), call: first, calls: x.calls, line: first.item.line, openable: true, inside: x.calls.length, fails: x.fails, tone: internal && !main ? "method" : "plain" }, depth, nest);
         } else {
           const p = to(first)!;
           see(p);
@@ -393,7 +403,7 @@ export function sequence(o: SeqOptions): Sequence {
       }
       return;
     }
-    const allQuiet = foldSteps && f.sections.every((s) => directCalls(s.children).every((c) => gone(c) || quietCall(c, at)));
+    const allQuiet = (foldSteps || !!main) && f.sections.every((s) => directCalls(s.children).every((c) => gone(c) || quietCall(c, at)));
     const isShown = choices.open[first.key] ?? !allQuiet;
     row({ id: first.key, k: "frame", from: at, to: at, block: first, op: f.op, text: f.guard ?? guardText(first, true), tone: f.tone, line: first.item.line, openable: true, open: isShown, calls, call: null, inside: calls.length, sub: isShown ? null : [...new Set(calls.map(shortCall))].join(", ") }, depth, nest);
     if (isShown) {
@@ -401,7 +411,7 @@ export function sequence(o: SeqOptions): Sequence {
         if (i > 0) row({ id: s.key, k: "section", from: at, to: at, block: s, op: f.op, text: guardText(s, false), tone: TONE[s.item.kind], line: s.item.line }, depth, nest);
         emit(s.children, at, depth, nest + 1);
       });
-    } else calls.forEach((c) => (count(c), counts.folded++));
+    } else calls.forEach((c) => (count(c), counts.folded++, (counts.closed += closedCalls(c)), main && !main.has(c.key) && counts.smaller++));
     row({ id: `${first.key} end`, k: "frameEnd", from: at, to: at, op: f.op, tone: f.tone, open: isShown }, depth, nest);
   };
 
@@ -626,10 +636,10 @@ export interface View {
 }
 
 /** Packages get a column each while the drawing stays within 8, else they share one. */
-export function groupingFor(tree: StoryTree, choices: Choices, group: Group, folderDepth: number, levels: number): Grouping {
+export function groupingFor(tree: StoryTree, choices: Choices, group: Group, folderDepth: number, levels: number, main: ReadonlySet<string> | null = null): Grouping {
   const each: Grouping = { group, folderDepth, mergePackages: false };
   if (choices.packages !== "auto") return { ...each, mergePackages: choices.packages === "together" };
-  const parts = sequence({ tree, choices: { ...choices, open: {} }, grouping: each, levels, foldSteps: false }).parts;
+  const parts = sequence({ tree, choices: { ...choices, open: {} }, grouping: each, levels, foldSteps: false, main }).parts;
   const packages = parts.filter((p) => p.startsWith("pk:")).length;
   return { ...each, mergePackages: packages > 1 && parts.length > MAX_PARTS };
 }
@@ -639,14 +649,14 @@ export function groupingFor(tree: StoryTree, choices: Choices, group: Group, fol
  * grouping that gives 3 to 8 participants. A long start opens no calls; a start that only hands
  * over opens further. What the reader has already set is kept.
  */
-export function chooseView(tree: StoryTree, choices: Choices, folderDepth: number, maxLevels: number): View {
+export function chooseView(tree: StoryTree, choices: Choices, folderDepth: number, maxLevels: number, main: ReadonlySet<string> | null = null): View {
   const depths = choices.levels.sequence !== null ? [choices.levels.sequence] : [2, 1, 3, 4].filter((l) => l === 1 || l <= Math.max(2, maxLevels));
   const groups: Group[] = choices.group.sequence ? [choices.group.sequence] : ["class", "file", "folder", "function"];
   let best: { cost: number; view: View } | null = null;
   for (const levels of depths) {
     for (const group of groups) {
-      const grouping = groupingFor(tree, choices, group, folderDepth, levels);
-      const plain = { tree, choices: { ...choices, open: {} }, grouping, levels };
+      const grouping = groupingFor(tree, choices, group, folderDepth, levels, main);
+      const plain = { tree, choices: { ...choices, open: {} }, grouping, levels, main };
       const ids = sequence({ ...plain, foldSteps: false }).parts;
       const parts = ids.length;
       const alone = ids.filter((id) => !id.startsWith("pk:")).length < 2;

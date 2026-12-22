@@ -25,5 +25,7 @@ export const monoW = (s: string, px: number) => s.length * px * 0.6;
 /** Characters of body text that fit; a little pessimistic, since letters differ. */
 export const bodyFit = (px: number, size: number) => Math.floor(px / (size * 0.53));
 
-/** Lines by how sure the target is: solid, dashed for name and import, dotted for a name alone. */
-export const DASH: Record<Match, string | undefined> = { exact: undefined, import: "7 2.5", name: "1.5 3" };
+/** Lines by how sure the target is: solid when the call was followed to its function, dashed when
+ *  it goes through an interface or a trait. A call with no known target is dotted (`LOST_DASH`). */
+export const DASH: Record<Match, string | undefined> = { exact: undefined, import: undefined, name: "6 3" };
+export const LOST_DASH = "1.5 3";

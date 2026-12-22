@@ -25,6 +25,8 @@ export interface Choices {
   packages: Packages;
   /** Fold calls that stay inside a participant; null folds them when there are 3 or more. */
   foldSteps: boolean | null;
+  /** Show every call. Otherwise each function shows the calls that matter and folds the rest. */
+  all: boolean;
 }
 
 export const NO_CHOICES: Choices = {
@@ -40,6 +42,7 @@ export const NO_CHOICES: Choices = {
   notes: {},
   packages: "auto",
   foldSteps: null,
+  all: false,
 };
 
 export const RUN = "run ";
@@ -58,7 +61,8 @@ export type Edit =
   | { t: "order"; ids: string[] }
   | { t: "note"; key: string; text: string }
   | { t: "packages"; packages: Packages }
-  | { t: "foldSteps"; on: boolean };
+  | { t: "foldSteps"; on: boolean }
+  | { t: "all"; on: boolean };
 
 export function applyEdit(c: Choices, e: Edit): Choices {
   switch (e.t) {
@@ -102,6 +106,8 @@ export function applyEdit(c: Choices, e: Edit): Choices {
       return { ...c, packages: e.packages };
     case "foldSteps":
       return { ...c, foldSteps: e.on };
+    case "all":
+      return c.all === e.on ? c : { ...c, all: e.on };
   }
 }
 
@@ -172,6 +178,7 @@ export function decodeChoices(state: string): Choices | null {
     notes: record(r.notes, isStr),
     packages: r.packages === "each" || r.packages === "together" || r.packages === "none" ? r.packages : "auto",
     foldSteps: typeof r.foldSteps === "boolean" ? r.foldSteps : null,
+    all: r.all === true,
   };
 }
 

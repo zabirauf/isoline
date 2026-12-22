@@ -32,4 +32,11 @@ more: boolean,
 /**
  * The callee is already open above this call.
  */
-recursive: boolean, } | { "t": "block", kind: BlockKind, kw: string, label: string, line: number, children: Array<StoryItem>, } | { "t": "exit", kind: ExitKind, label: string, line: number, };
+recursive: boolean, 
+/**
+ * How much the call matters among the calls of its function, 0 to 100: what the
+ * callee reaches, how many others call it, whether the call leaves the folder, and
+ * whether the caller waits for it, returns it or ends with it. The views show the
+ * highest and fold the rest.
+ */
+importance: number, } | { "t": "block", kind: BlockKind, kw: string, label: string, line: number, children: Array<StoryItem>, } | { "t": "exit", kind: ExitKind, label: string, line: number, };

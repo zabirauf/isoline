@@ -16,8 +16,9 @@ export interface SeenCall {
   ghost: boolean;
 }
 
-/** The calls on screen at this depth, in order, with the parts they join. */
-export function seenCalls(tree: StoryTree, choices: Choices, grouping: Grouping, levels: number, showHidden = false): SeenCall[] {
+/** The calls on screen at this depth, in order, with the parts they join. With `main`, only the
+ *  calls that matter; `left` then counts the smaller ones that were passed over. */
+export function seenCalls(tree: StoryTree, choices: Choices, grouping: Grouping, levels: number, showHidden = false, main: ReadonlySet<string> | null = null, left: { smaller: number } = { smaller: 0 }): SeenCall[] {
   const hidden = new Set(choices.hidden);
   const hiddenParts = new Set(choices.hiddenParts);
   const root = partIdOf(tree.root.target!, grouping);
@@ -33,8 +34,13 @@ export function seenCalls(tree: StoryTree, choices: Choices, grouping: Grouping,
       const to = partOfCall(n, grouping);
       const ghost = hidden.has(n.key) || (!!to && to !== root && hiddenParts.has(to));
       if (ghost && !showHidden) continue;
+      // A call the reader opened or wrote a note on is drawn, however small.
+      if (main && !main.has(n.key) && choices.open[n.key] !== true && choices.notes[n.key] === undefined) {
+        left.smaller++;
+        continue;
+      }
       out.push({ call: n, from: at, to, ghost });
-      if (to && isOpen(n, choices, levels, grouping)) walk(n.children, to);
+      if (to && isOpen(n, choices, levels, grouping, main)) walk(n.children, to);
     }
   };
   walk(tree.root.children, root);

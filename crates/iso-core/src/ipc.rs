@@ -939,12 +939,16 @@ ipc! {
         pub test: bool,
     }
 
-    /// Returned by `find_paths`: how one place reaches another, shortest first.
+    /// Returned by `find_paths`: how one place reaches another, the most telling paths first.
+    /// Paths through helpers that everything calls come last.
     pub struct PathSearch {
         pub paths: Vec<CallPath>,
         /// Functions visited; the search stops at a limit.
         pub visited: u32,
         pub truncated: bool,
+        /// When no path was found: how far the search got, and where to look.
+        #[serde(default)]
+        pub trail: Option<Trail>,
     }
 
     pub struct CallPath {
@@ -955,7 +959,46 @@ ipc! {
         pub target: StoryTarget,
         /// Line of the call to this step in the step before it (0 for the first).
         pub call_line: u32,
+        /// `inferred` when the call goes through an interface or a trait.
         pub confidence: Confidence,
+        /// Functions outside tests that call this one, counted over its first 100 calls.
+        #[serde(default)]
+        pub callers: u32,
+    }
+
+    /// Where a search without a result stopped, from both ends.
+    pub struct Trail {
+        /// Functions reached by following calls from the start, and the longest chain of calls.
+        pub forward: u32,
+        pub forward_calls: u32,
+        /// Functions that reach the target. 0 when the target is too large to search from.
+        pub backward: u32,
+        /// Reached functions where the trail can go on unseen, the likeliest first.
+        pub stops: Vec<TrailStop>,
+        /// Functions that reach the target and that nothing known calls.
+        pub roots: Vec<StoryTarget>,
+    }
+
+    pub struct TrailStop {
+        pub target: StoryTarget,
+        /// Calls from the start to here.
+        pub calls: u32,
+        /// Its calls whose target the index does not know.
+        pub unknown: Vec<TrailCall>,
+        /// A function that reaches the target and that this one names without a call the index
+        /// can follow.
+        pub lead: Option<TrailLead>,
+    }
+
+    pub struct TrailCall {
+        pub label: String,
+        pub line: u32,
+    }
+
+    pub struct TrailLead {
+        pub target: StoryTarget,
+        /// Where the stop names it.
+        pub line: u32,
     }
 
     // ---------- change story ----------
@@ -1047,6 +1090,12 @@ pub enum StoryItem {
         more: bool,
         /// The callee is already open above this call.
         recursive: bool,
+        /// How much the call matters among the calls of its function, 0 to 100: what the
+        /// callee reaches, how many others call it, whether the call leaves the folder, and
+        /// whether the caller waits for it, returns it or ends with it. The views show the
+        /// highest and fold the rest.
+        #[serde(default)]
+        importance: u8,
     },
     Block {
         kind: crate::BlockKind,

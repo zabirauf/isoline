@@ -23,16 +23,28 @@ export function placeLabel(id: string): string {
   return name ?? path;
 }
 
-/** Search hits as places, with the folders on the way to them that match what was typed. */
+/** Whether a folder matches a path as far as it was typed: `iso-cli/s` finds `crates/iso-cli/src`. */
+function folderMatches(folder: string, typed: string): boolean {
+  const at = `/${folder}`.indexOf(`/${typed}`);
+  // What was typed last may be the start of a name: nothing but the rest of it may follow.
+  return at >= 0 && !folder.slice(at + typed.length).includes("/");
+}
+
+/**
+ * Search hits as places, with the folders on the way to them that match what was typed. A path
+ * typed with a `/` is a wish for a folder or a file, so its folders come before the files in
+ * them; a word is a wish for a function, so folders come last.
+ */
 export function placesFor(hits: SearchHit[], query: string, limit = 20): Place[] {
   const q = query.trim().toLowerCase().replace(/\/$/, "");
+  const typedPath = q.includes("/") && !q.includes("#");
   const folders = new Map<string, Place>();
   for (const h of hits) {
     const parts = h.path.split("/");
     for (let i = 1; i < parts.length; i++) {
       const path = parts.slice(0, i).join("/");
       const low = path.toLowerCase();
-      if (q && !folders.has(path) && (parts[i - 1].toLowerCase().includes(q) || (q.includes("/") && low.endsWith(q)))) folders.set(path, { id: path, kind: "folder", name: parts[i - 1], path });
+      if (q && !folders.has(path) && (typedPath ? folderMatches(low, q) : parts[i - 1].toLowerCase().includes(q))) folders.set(path, { id: path, kind: "folder", name: parts[i - 1], path });
     }
   }
   const near = [...folders.values()].sort((a, b) => Number(b.path.toLowerCase() === q) - Number(a.path.toLowerCase() === q) || Number(b.name.toLowerCase() === q) - Number(a.name.toLowerCase() === q) || a.path.length - b.path.length).slice(0, 4);
@@ -46,7 +58,7 @@ export function placesFor(hits: SearchHit[], query: string, limit = 20): Place[]
     const i = typed.indexOf("#");
     exact.unshift(rest.find((p) => p.id.toLowerCase() === q) ?? { id: typed, kind: "symbol", name: typed.slice(i + 1), path: typed.slice(0, i) });
   }
-  return [...exact, ...rest, ...near].filter((p) => !seen.has(p.id) && seen.add(p.id)).slice(0, limit);
+  return (typedPath ? [...exact, ...near, ...rest] : [...exact, ...rest, ...near]).filter((p) => !seen.has(p.id) && seen.add(p.id)).slice(0, limit);
 }
 
 /** Steps of a long path that start folded: the ends say the most. `null` when it all fits. */

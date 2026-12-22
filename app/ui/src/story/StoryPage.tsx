@@ -13,6 +13,7 @@ import { allPartIds, folderDepthFor, partIdOf, partNames, storeOf, packageOf, ea
 import { callsToLoad, decodeChoices, edit, encodeChoices, NO_CHOICES, prune, redo, RUN, startUndo, undo, type Choices, type Drawing, type Edit, type Group, type Undoable } from "../lib/storyEdits";
 import { buildTree, chain, firstSentence, lastName, ROOT, targetId, type SCall, type StoryTree, matchOf } from "../lib/storyTree";
 import { chooseView, sequence, type Counts, type PlacedRow, type Row } from "../lib/storySeq";
+import { mainCalls } from "../lib/storyPick";
 import { architecture, carries, dataFlow, seenCalls, type GLink, type GNode, type SeenCall } from "../lib/storyGraph";
 import { graphMermaid, REACH_WORD, sequenceMermaid } from "../lib/storyMermaid";
 import { Sequence, reorder } from "./Sequence";
@@ -41,7 +42,8 @@ const ARCH_MAX = 14;
 /** Folders it starts with; more levels are one click away. */
 const ARCH_BOXES = 7;
 
-type Selection = { t: "row"; id: string } | { t: "part"; id: string; fns: string[] } | { t: "link"; from: string; to: string; keys: string[]; drawing: Drawing };
+/** `focus`: picked in a data flow or an architecture, where the rest steps back. */
+type Selection = { t: "row"; id: string; focus?: boolean } | { t: "part"; id: string; fns: string[] } | { t: "link"; from: string; to: string; keys: string[]; drawing: Drawing };
 
 interface Loaded {
   story: Story;
@@ -172,20 +174,23 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
 
   // ---------- the three drawings ----------
   const c = u.now;
+  // The calls that matter in each function; null when the reader asked for every call.
+  const baseMain = useMemo(() => (base && !c.all ? mainCalls(base) : null), [base, c.all]);
+  const main = useMemo(() => (tree && !c.all ? mainCalls(tree) : null), [tree, c.all]);
   // Picked from the story as it first loaded, and kept while calls open.
-  const view = useMemo(() => (base ? chooseView(base, { ...NO_CHOICES, levels: c.levels, group: c.group, packages: c.packages, foldSteps: c.foldSteps }, folderDepth, data!.story.depth) : null), [base, folderDepth, c.levels, c.group, c.packages, c.foldSteps]);
+  const view = useMemo(() => (base ? chooseView(base, { ...NO_CHOICES, levels: c.levels, group: c.group, packages: c.packages, foldSteps: c.foldSteps }, folderDepth, data!.story.depth, baseMain) : null), [base, baseMain, folderDepth, c.levels, c.group, c.packages, c.foldSteps]);
   const seq = useMemo(() => {
     if (!tree || !view) return null;
-    const s = sequence({ tree, choices: c, grouping: view.grouping, levels: view.levels, foldSteps: view.foldSteps, known: c.order.length ? [...c.order, ...known.current.filter((x) => !c.order.includes(x))] : known.current, showHidden });
+    const s = sequence({ tree, choices: c, grouping: view.grouping, levels: view.levels, foldSteps: view.foldSteps, known: c.order.length ? [...c.order, ...known.current.filter((x) => !c.order.includes(x))] : known.current, showHidden, main });
     known.current = [...known.current, ...s.parts.filter((x) => !known.current.includes(x))];
     return s;
-  }, [tree, view, c, showHidden]);
+  }, [tree, view, c, showHidden, main]);
 
   const graphs = useMemo((): Record<"dataflow" | "architecture", { grouping: Grouping; levels: number }> | null => {
     if (!base || !view) return null;
     const archDepth = folderDepthFor(base, ARCH_MAX);
     const mk = (group: Group, depth = folderDepth): Grouping => ({ group, folderDepth: depth, mergePackages: false });
-    const calls = (group: Group, levels: number, depth?: number) => seenCalls(base, NO_CHOICES, mk(group, depth), levels);
+    const calls = (group: Group, levels: number, depth?: number) => seenCalls(base, NO_CHOICES, mk(group, depth), levels, false, baseMain);
     const boxes = (group: Group, levels: number, depth?: number) => new Set([partIdOf(base.root.target!, mk(group, depth)), ...calls(group, levels, depth).filter((x) => x.call.target).map((x) => x.to)]).size;
     // Data flow: functions as boxes while there are few enough, or else what they belong to.
     const flowLevels = c.levels.dataflow ?? (boxes("function", 2) <= FLOW_MAX ? 2 : 1);
@@ -194,11 +199,14 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     const archLevels = c.levels.architecture ?? ([3, 2, 1].map((l) => Math.min(l, base.story.depth)).find((l) => boxes("folder", l, archDepth) <= ARCH_BOXES) ?? 1);
     const arch = c.group.architecture ?? (["folder", "file", "class"] as const).find((g) => boxes(g, archLevels, archDepth) > 1) ?? "file";
     return { dataflow: { grouping: mk(flow), levels: flowLevels }, architecture: { grouping: { ...mk(arch, archDepth), mergePackages: c.packages === "together" }, levels: archLevels } };
-  }, [base, view, folderDepth, c.group, c.packages, c.levels]);
+  }, [base, baseMain, view, folderDepth, c.group, c.packages, c.levels]);
   const kind = drawing === "sequence" ? null : drawing;
   const grouping = kind ? graphs?.[kind].grouping : view?.grouping;
   const levels = (kind ? graphs?.[kind].levels : view?.levels) ?? 2;
-  const seen = useMemo(() => (tree && grouping ? seenCalls(tree, c, grouping, levels, showHidden) : []), [tree, grouping, levels, c, showHidden]);
+  const [seen, smaller] = useMemo((): [SeenCall[], number] => {
+    const left = { smaller: 0 };
+    return [tree && grouping ? seenCalls(tree, c, grouping, levels, showHidden, main, left) : [], left.smaller];
+  }, [tree, grouping, levels, c, showHidden, main]);
   const rootId = tree && grouping ? partIdOf(tree.root.target!, grouping) : "";
 
   const names = useMemo(() => {
@@ -235,7 +243,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
   }, [tree, sel, selRow, seen]);
   const selKeys = useMemo(() => new Set(selCalls.map((x) => x.key)), [selCalls]);
   const selTargets = useMemo(() => new Set(sel?.t === "part" ? sel.fns : selCalls.flatMap((x) => [x, x.parent].flatMap((y) => (y?.target ? [targetId(y.target)] : [])))), [sel, selCalls]);
-  const wide = sel?.t === "part" || sel?.t === "link" || !!type;
+  const wide = sel?.t === "part" || sel?.t === "link" || !!type || (sel?.t === "row" && !!sel.focus);
 
   const litCalls = useCallback((calls: SCall[]) => (type ? calls.some((x) => carries(x, type)) : calls.some((x) => selKeys.has(x.key))), [type, selKeys]);
   const litRow = useCallback((r: PlacedRow) => (type ? r.calls.length > 0 && r.k !== "frame" && litCalls(r.calls) : wide && r.k !== "frame" && litCalls(r.calls)), [type, wide, litCalls]);
@@ -264,6 +272,25 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     setSel(null);
     setType(null);
   }, []);
+  /** A call picked in one drawing stays picked in the next, without the rest stepping back. */
+  const switchDrawing = useCallback((d: Drawing) => {
+    setDrawing(d);
+    setSel((s) => (s?.t === "row" && s.focus ? { t: "row", id: s.id } : s));
+  }, []);
+  // Esc lets go of the selection wherever the keyboard is on the page. Menus and popovers take
+  // the key before it gets here, and a text field keeps it.
+  const picked = !!sel || !!type;
+  useEffect(() => {
+    if (!picked) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable], .monaco-editor, .term-panel")) return;
+      e.preventDefault();
+      clear();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [picked, clear]);
 
   // ---------- edits ----------
   const doEdit = useCallback((e: Edit) => setU((x) => edit(x, e)), []);
@@ -407,8 +434,8 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     { kind: "radio", label: "Always each on its own", checked: c.packages === "each", onSelect: () => doEdit({ t: "packages", packages: "each" }) },
     { kind: "radio", label: "All together", checked: c.packages === "together", onSelect: () => doEdit({ t: "packages", packages: "together" }) },
     { kind: "radio", label: "Leave out", checked: c.packages === "none", onSelect: () => doEdit({ t: "packages", packages: "none" }) },
-    { kind: "sep" },
-    { kind: "toggle", label: "Fold internal steps", checked: !!view?.foldSteps, onSelect: () => doEdit({ t: "foldSteps", on: !view?.foldSteps }) },
+    // With only the calls that matter on screen, the rest is folded already.
+    ...(c.all ? ([{ kind: "sep" }, { kind: "toggle", label: "Fold internal steps", checked: !!view?.foldSteps, onSelect: () => doEdit({ t: "foldSteps", on: !view?.foldSteps }) }] satisfies MenuItem[]) : []),
   ];
 
   return (
@@ -443,7 +470,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
           </p>
         )}
         <div className="st-tools">
-          <Seg label="Drawing" value={drawing} onChange={setDrawing} options={DRAWINGS} />
+          <Seg label="Drawing" value={drawing} onChange={switchDrawing} options={DRAWINGS} />
           <Menu
             align="left"
             ariaLabel={`${drawing === "sequence" ? "Columns" : "Boxes"} are ${GROUP_WORD[groupNow].toLowerCase()}`}
@@ -457,6 +484,18 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
           <span className="st-levels">
             <span className="caption">Levels</span>
             <Seg label="Levels of calls opened" value={String(levels)} onChange={(v) => doEdit({ t: "levels", drawing, levels: Number(v) })} options={Array.from({ length: Math.max(DEPTH, levels) }, (_, i) => [String(i + 1), String(i + 1), i === 0 ? "Only what the start calls itself" : `Open ${plural(i, "level")} of calls inside`])} />
+          </span>
+          <span className="st-levels">
+            <span className="caption">Calls</span>
+            <Seg
+              label="Which calls are shown"
+              value={c.all ? "all" : "main"}
+              onChange={(v) => doEdit({ t: "all", on: v === "all" })}
+              options={[
+                ["main", "Main", "The calls that matter most in each function. The others are folded where they are, with a count."],
+                ["all", "All", "Every call"],
+              ]}
+            />
           </span>
           <Menu align="left" label="Show" ariaLabel="What to show" items={viewItems} />
           <button type="button" className="iso-btn quiet" disabled={!u.past.length} onClick={() => setU(undo)} title="Undo (⌘Z)">
@@ -524,7 +563,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
               </p>
             </div>
           ) : kind ? (
-            <GraphView kind={kind} build={build} name={name} rootId={rootId} litLink={litLink} litNode={litNode} dim={!!sel || !!type} onNode={(n) => selectPart(n.id)} onLink={(l) => (setType(null), setSel(l.calls.length === 1 ? { t: "row", id: l.calls[0].key } : { t: "link", from: l.from, to: l.to, keys: l.calls.map((x) => x.key), drawing }), side.show())} onClear={clear} />
+            <GraphView kind={kind} build={build} name={name} rootId={rootId} litLink={litLink} litNode={litNode} dim={wide} onNode={(n) => selectPart(n.id)} onLink={(l) => (setType(null), setSel(l.calls.length === 1 ? { t: "row", id: l.calls[0].key, focus: true } : { t: "link", from: l.from, to: l.to, keys: l.calls.map((x) => x.key), drawing }), side.show())} onClear={clear} />
           ) : (
             <Sequence
               seq={seq}
@@ -550,7 +589,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
           )}
           {data && seq && (
             <footer className="st-foot">
-              <span>{NOT_A_RUN}</span> <LeftOut tree={tree!} counts={kind ? graphCounts(tree!, seen) : seq.counts} drawing={drawing} />
+              <span>{NOT_A_RUN}</span> <LeftOut tree={tree!} counts={kind ? graphCounts(tree!, seen, smaller) : seq.counts} drawing={drawing} onAll={() => doEdit({ t: "all", on: true })} />
             </footer>
           )}
         </div>
@@ -636,25 +675,40 @@ function reach(tree: StoryTree): string | null {
   return `Within ${plural(tree.story.depth, "call")} it can run ${plural(fns.size, "function")} in ${plural(files.size, "file")}${outside.length ? `, and reaches ${outside.join(" and ")}` : ""}.`;
 }
 
-type Shown = Pick<Counts, "shown" | "folded" | "closed" | "unknown" | "imported" | "likely">;
+type Shown = Pick<Counts, "shown" | "folded" | "closed" | "unknown" | "smaller" | "likely">;
 
-function graphCounts(tree: StoryTree, seen: SeenCall[]): Shown {
+function graphCounts(tree: StoryTree, seen: SeenCall[], smaller: number): Shown {
   let all = 0;
   eachCall(tree.root.children, () => void all++);
-  return { shown: seen.length, folded: 0, closed: all - seen.length, unknown: seen.filter((s) => s.to === null).length, imported: seen.filter((s) => matchOf(s.call) === "import").length, likely: seen.filter((s) => matchOf(s.call) === "name").length };
+  return { shown: seen.length, folded: 0, closed: all - seen.length - smaller, smaller, unknown: seen.filter((s) => s.to === null).length, likely: seen.filter((s) => matchOf(s.call) === "name").length };
 }
 
-function LeftOut({ tree, counts: n, drawing }: { tree: StoryTree; counts: Shown; drawing: Drawing }) {
+/** What the drawing holds and what it leaves out, each with its count. The lines are the legend:
+ *  solid for a call followed to its function, dashed and dotted for the two kinds of doubt. */
+function LeftOut({ tree, counts: n, drawing, onAll }: { tree: StoryTree; counts: Shown; drawing: Drawing; onAll(): void }) {
   const story = tree.story;
   const builtin = story.hidden + tree.trimmed;
+  const seq = drawing === "sequence";
   const bits = [
-    `${plural(n.shown, "call")} here${n.folded && drawing === "sequence" ? `, ${fmtInt(n.folded)} of them folded` : ""}`,
+    `${plural(n.shown, "call")} here${n.folded && seq ? `, ${fmtInt(n.folded)} of them folded` : ""}`,
+    n.smaller && !seq ? `${plural(n.smaller, "smaller call")} not drawn` : "",
     n.closed ? `${fmtInt(n.closed)} more inside closed calls` : "",
-    n.unknown ? `${fmtInt(n.unknown)} with an unknown target${drawing === "sequence" ? "" : ", not drawn"}` : "",
-    n.imported ? `${fmtInt(n.imported)} matched by name and import (dashed)` : "",
-    n.likely ? `${fmtInt(n.likely)} by name alone (dotted)` : "",
+    n.likely ? `${fmtInt(n.likely)} through an interface or a trait (dashed)` : "",
+    n.unknown ? `${fmtInt(n.unknown)} with an unknown target${seq ? " (dotted)" : ", not drawn"}` : "",
     builtin ? `${plural(builtin, "built-in call")} left out` : "",
     story.truncated ? "very long, so some calls load when opened" : "",
   ].filter(Boolean);
-  return <span className="muted">{bits.join(" · ")}</span>;
+  return (
+    <span className="muted">
+      {bits.join(" · ")}
+      {n.smaller > 0 && (
+        <>
+          {" · "}
+          <button type="button" className="link" onClick={onAll}>
+            Show all calls
+          </button>
+        </>
+      )}
+    </span>
+  );
 }

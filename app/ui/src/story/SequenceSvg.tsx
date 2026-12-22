@@ -4,7 +4,7 @@ import { memo } from "react";
 import { describePart } from "../lib/storyParts";
 import { clip, ROOT } from "../lib/storyTree";
 import { ARROW, HEAD_H, isStep, LEFT, wrapName, type PlacedRow, type SeqLayout } from "../lib/storySeq";
-import { DASH, BODY_FONT, bodyFit, MONO_FONT, monoW, toneOf, type Paint } from "./paint";
+import { DASH, LOST_DASH, BODY_FONT, bodyFit, MONO_FONT, monoW, toneOf, type Paint } from "./paint";
 
 const BAR = 8;
 const STEP = 4;
@@ -160,7 +160,7 @@ function RowG({ r, L, paint, lit, dim, busy, current }: { r: PlacedRow; L: SeqLa
       const m = y + 14;
       body = (
         <>
-          <line x1={a} x2={a + 26} y1={m} y2={m} stroke={paint.muted} strokeDasharray="3 3" />
+          <line x1={a} x2={a + 26} y1={m} y2={m} stroke={paint.muted} strokeWidth={1.4} strokeDasharray={LOST_DASH} strokeLinecap="round" />
           <Head x={a + 26} y={m} dir={1} color={paint.muted} open />
           <circle cx={a + 34} cy={m} r={6.5} fill={paint.surface} stroke={paint.muted} strokeDasharray="2 2" />
           <text x={a + 34} y={m + 3.5} textAnchor="middle" fontFamily={MONO_FONT} fontSize={9.5} fill={paint.muted}>

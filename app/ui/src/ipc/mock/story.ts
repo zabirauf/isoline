@@ -80,7 +80,7 @@ function itemsOf(path: string, name: string, depth: number, above: string[], n: 
   const extra = OVERLAY[name]?.calls;
   if (extra) {
     return extra.map((c, i): StoryItem => {
-      const base = { t: "call" as const, id: `${id}.${i}`, line: 4, awaited: false, confidence: "exact" as const, children: [], more: false, recursive: false };
+      const base = { t: "call" as const, id: `${id}.${i}`, line: 4, awaited: false, confidence: "exact" as const, children: [], more: false, recursive: false, importance: 50 };
       if (Array.isArray(c)) {
         n.external++;
         return { ...base, label: c[1], resolution: "external", target: null, external: c[0] };
@@ -115,7 +115,7 @@ function itemsOf(path: string, name: string, depth: number, above: string[], n: 
       const follow = has && !recursive && depth > 1;
       const children = follow ? itemsOf(t!.path, t!.name, depth - 1, [...above, key!], n, here) : [];
       return [
-        { t: "call", id: here, label: it.label, line: it.line, awaited: it.await, resolution: t ? "repo" : ext ? "external" : "unknown", confidence: t && k === "method" ? "heuristic" : "exact", target: t, external: ext ?? (t ? null : k === "method" ? (it.label.split(".")[0] ?? null) : null), children, more: has && !recursive && !follow, recursive },
+        { t: "call", id: here, label: it.label, line: it.line, awaited: it.await, resolution: t ? "repo" : ext ? "external" : "unknown", confidence: t && k === "method" ? "heuristic" : "exact", target: t, external: ext ?? (t ? null : k === "method" ? (it.label.split(".")[0] ?? null) : null), children, more: has && !recursive && !follow, recursive, importance: t ? (it.await ? 62 : 48) : ext ? 30 : 14 },
         ...inner,
       ];
     });
@@ -134,10 +134,10 @@ function huge(): Story {
       const ext = k === 2;
       if (ext) n.external++;
       else n.resolved++;
-      return { t: "call", id: `${i}.${k}`, label: ext ? "query" : `${q}Step${i}`, line: 4, awaited: false, resolution: ext ? "external" : "repo", confidence: "exact", target: ext ? null : target(`src/${q}/index.ts`, `${q}Step${i}`, { params: [p("id", "string")], returns: "void" }), external: ext ? "pg" : null, children: [], more: false, recursive: false };
+      return { t: "call", id: `${i}.${k}`, label: ext ? "query" : `${q}Step${i}`, line: 4, awaited: false, resolution: ext ? "external" : "repo", confidence: "exact", target: ext ? null : target(`src/${q}/index.ts`, `${q}Step${i}`, { params: [p("id", "string")], returns: "void" }), external: ext ? "pg" : null, children: [], more: false, recursive: false, importance: ext ? 30 : 40 };
     });
     n.resolved++;
-    const call: StoryItem = { t: "call", id: `${i}`, label: `${m}Task${i}`, line: 4, awaited: i % 4 === 0, resolution: "repo", confidence: i % 9 ? "exact" : "heuristic", target: target(`src/${m}/index.ts`, `${m}Task${i}`, { params: [p("order", "Order")], returns: "Receipt", doc: `Handles step ${i} of an order.` }), external: null, children: kids, more: false, recursive: false };
+    const call: StoryItem = { t: "call", id: `${i}`, label: `${m}Task${i}`, line: 4, awaited: i % 4 === 0, resolution: "repo", confidence: i % 9 ? "exact" : "heuristic", target: target(`src/${m}/index.ts`, `${m}Task${i}`, { params: [p("order", "Order")], returns: "Receipt", doc: `Handles step ${i} of an order.` }), external: null, children: kids, more: false, recursive: false, importance: i % 4 === 0 ? 62 : 45 };
     items.push(i % 10 === 5 ? { t: "block", kind: "loop", kw: "loop", label: "for (const item of order.items)", line: 4, children: [call] } : call);
   }
   return { root: target(SHOP, "run", { params: [p("order", "Order")], returns: "Receipt", doc: "Runs every step of a very long order." }), items, depth: 3, ...n, truncated: true };
@@ -166,7 +166,7 @@ function findPaths(from: string, to: string, limit: number): PathSearch {
     if (t && matches(t, from)) starts.push(t);
   }
   const paths: CallPath[] = [];
-  const queue: CallPath["steps"][] = starts.map((t) => [{ target: t, callLine: 0, confidence: "exact" }]);
+  const queue: CallPath["steps"][] = starts.map((t) => [{ target: t, callLine: 0, confidence: "exact", callers: 0 }]);
   const seen = new Set<string>();
   let visited = 0;
   while (queue.length && paths.length < limit) {
@@ -183,12 +183,13 @@ function findPaths(from: string, to: string, limit: number): PathSearch {
     const calls = (items: StoryItem[]) => {
       for (const it of items) {
         if (it.t === "block") calls(it.children);
-        else if (it.t === "call" && it.target && !steps.some((s) => s.target.name === it.target!.name && s.target.path === it.target!.path)) queue.push([...steps, { target: it.target, callLine: it.line, confidence: it.confidence }]);
+        else if (it.t === "call" && it.target && !steps.some((s) => s.target.name === it.target!.name && s.target.path === it.target!.path)) queue.push([...steps, { target: it.target, callLine: it.line, confidence: it.confidence, callers: 0 }]);
       }
     };
     calls(itemsOf(last.target.path, last.target.name, 1, [], { resolved: 0, external: 0, unknown: 0, hidden: 0 }, "p"));
   }
-  return { paths, visited, truncated: false };
+  // The mock has no index to say where a trail stops: only how far it got.
+  return { paths, visited, truncated: false, trail: paths.length ? null : { forward: visited, forwardCalls: 0, backward: 0, stops: [], roots: [] } };
 }
 
 const wait = (ms = 15) => new Promise((r) => setTimeout(r, ms));

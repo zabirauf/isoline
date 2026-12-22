@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget};
+use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget, StoryVia};
 use iso_core::{
     BlockKind, CallFact, Confidence, EdgeKind, ExitKind, FileId, FlowItem, FlowTarget,
     FlowTargetKind, FlowUnit, Language, SymbolFact, SymbolId, SymbolKind,
@@ -75,6 +75,8 @@ struct Call {
     /// The symbol, and the unit to open, when it has one.
     target: Option<(FileId, String)>,
     external: Option<String>,
+    /// Reached by its name across a process boundary.
+    via: Option<StoryVia>,
 }
 
 /// An opened call: its body, and the opened calls in it.
@@ -481,6 +483,7 @@ impl Teller<'_> {
                         confidence: c.confidence,
                         target,
                         external: c.external.clone(),
+                        via: c.via,
                         children,
                         more: nodes[n].more[*i],
                         recursive,
@@ -553,7 +556,10 @@ impl Walk<'_, '_> {
                     inner,
                     ..
                 } => {
-                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty();
+                    // `call("open_repo")`: a command sent by name, told as the handler it reaches.
+                    let (name, recv) = split_label(label);
+                    let sends = recv.is_none() && self.r.command_sent(name, *line).is_some();
+                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty() && !sends;
                     // A helper inside the unit is told where it is called.
                     if !local {
                         let label = label.replace(" .", ".");
@@ -561,14 +567,19 @@ impl Walk<'_, '_> {
                             .call(&label, target, *line, *awaited)
                             .filter(|c| !self.chained(c));
                         match call {
-                            Some(c) => {
+                            Some(mut c) => {
+                                if sends && c.resolution == StoryResolution::Repo {
+                                    c.via = Some(StoryVia::Command);
+                                }
                                 out.push(Piece::Call(self.body.calls.len()));
                                 self.body.calls.push(c);
                             }
                             None => self.body.hidden += 1,
                         }
                     }
-                    out.extend(self.items(inner, false));
+                    if !sends {
+                        out.extend(self.items(inner, false));
+                    }
                     // Conditions with calls come just before their block.
                     skipped = was;
                 }
@@ -677,6 +688,7 @@ impl Walk<'_, '_> {
                 confidence,
                 target,
                 external,
+                via: None,
             })
         };
         let unknown = |ty| show(StoryResolution::Unknown, Confidence::Heuristic, None, ty);

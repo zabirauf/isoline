@@ -642,6 +642,30 @@ impl Engine {
             }
             Ok(())
         })?;
+        // A command is matched to its handler by name, not through an import: when a Rust file
+        // changed, the files that send commands are read again. There are few of them, and
+        // their list is kept beside the index (`edges::rebuild`).
+        self.index.read(|c| {
+            let senders = crate::edges::command_senders(c)?;
+            if senders.is_empty() {
+                return Ok(());
+            }
+            let mut rust = !deleted_ids.is_empty() || facts_changed.len() > 200;
+            for f in facts_changed.iter() {
+                if rust {
+                    break;
+                }
+                rust = iso_index::file_by_id(c, *f)?.is_some_and(|r| r.lang == Language::Rust);
+            }
+            if rust {
+                for f in senders {
+                    if !edge_targets.contains(&f) && !deleted_ids.contains(&f) {
+                        dependents.insert(f);
+                    }
+                }
+            }
+            Ok(())
+        })?;
         rep.dependents_recomputed = dependents.len() as u32;
         edge_targets.extend(dependents.iter().copied());
         rep.edge_files = edge_targets.len() as u32;

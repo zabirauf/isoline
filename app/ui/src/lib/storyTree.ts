@@ -200,7 +200,13 @@ export function paramName(p: ParamInfo): string {
 /** `open(path, limit)`; long lists end in `…`. Calls out of the repo keep the code's own words. */
 export function callText(c: { target: StoryTarget | null; item: CallItem }): string {
   if (!c.target) return `${clip(cleanLabel(c.item.label), 40)}()`;
-  return `${lastName(c.target.name)}(${paramText(c.target)})`;
+  return `${shownName(c.target)}(${paramText(c.target)})`;
+}
+
+/** A Rust method keeps its type, as the code writes it: `Engine::open` and `Index::open` are two things. */
+export function shownName(t: StoryTarget): string {
+  const name = lastName(t.name);
+  return t.owner && t.path.endsWith(".rs") ? `${lastName(t.owner)}::${name}` : name;
 }
 
 export function paramText(t: StoryTarget, max = 34): string {

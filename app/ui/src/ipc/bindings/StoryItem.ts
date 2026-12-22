@@ -4,6 +4,7 @@ import type { Confidence } from "./Confidence";
 import type { ExitKind } from "./ExitKind";
 import type { StoryResolution } from "./StoryResolution";
 import type { StoryTarget } from "./StoryTarget";
+import type { StoryVia } from "./StoryVia";
 
 /**
  * One step of a story. Blocks keep the control flow around the calls.
@@ -21,6 +22,12 @@ target: StoryTarget | null,
  * Package, for external calls; the receiver's type for unknown ones, when known.
  */
 external: string | null, 
+/**
+ * Set when this is not a direct call: `command` when the callee is reached by its
+ * name across a process boundary (a Tauri command). Draw it as less certain than a
+ * call.
+ */
+via?: StoryVia, 
 /**
  * What happens inside the callee.
  */

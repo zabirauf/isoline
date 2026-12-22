@@ -10,8 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use iso_core::{
-    CallFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language, RefFact,
-    SymbolFact, SymbolKind, TypeFactKind, hash64,
+    CallFact, CommandFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language,
+    RefFact, SymbolFact, SymbolKind, TypeFactKind, hash64,
 };
 use tree_sitter::Node;
 
@@ -71,6 +71,8 @@ fn facts(jf: &'static JsFlow, src: &str, tree: &tree_sitter::Tree) -> FileFacts 
         private_members: HashSet::new(),
         export_only: HashSet::new(),
         types: TypeFacts::default(),
+        reassigned: None,
+        invokers: Vec::new(),
         depth: 0,
     };
     ex.collect_bindings(root);
@@ -173,6 +175,13 @@ struct Ex<'s> {
     /// mark the binding and are not references.
     export_only: HashSet<usize>,
     types: TypeFacts,
+    /// Names assigned again after their declaration, anywhere in the file. Read on the first
+    /// `let x = f` that needs it.
+    reassigned: Option<HashSet<&'s str>>,
+    /// Names that send a Tauri command when called with its name: `invoke` loaded inside a
+    /// function, and local wrappers of it (`const call = (cmd, args) => invoke(cmd, args)`).
+    /// With the index of the binding in `shadow`, or `usize::MAX` at file level.
+    invokers: Vec<(&'s str, usize)>,
     /// Current `visit` recursion depth (see [`crate::util::MAX_VISIT_DEPTH`]).
     depth: usize,
 }
@@ -200,6 +209,20 @@ fn join(prefix: &Option<Rc<str>>, name: &str) -> String {
         Some(p) => format!("{p}.{name}"),
         None => name.to_string(),
     }
+}
+
+/// A module of Tauri's JavaScript API that exports `invoke`.
+fn is_tauri_api(spec: &str) -> bool {
+    matches!(
+        spec,
+        "@tauri-apps/api" | "@tauri-apps/api/core" | "@tauri-apps/api/tauri"
+    )
+}
+
+/// A type text that is a function type: `(x: T) => U`, `<T>(x: T) => U`, `typeof run`.
+fn is_function_type(ty: &str) -> bool {
+    let t = ty.trim_start();
+    (t.contains("=>") && (t.starts_with('(') || t.starts_with('<'))) || t.starts_with("typeof ")
 }
 
 /// JSDoc text without markers.
@@ -396,6 +419,135 @@ impl<'s> Ex<'s> {
         self.pattern_names(pat, &mut |s: &mut Self, n| s.shadow.push(n));
     }
 
+    /// Leave a scope: forget the local names bound since `mark`.
+    fn unshadow(&mut self, mark: usize) {
+        self.shadow.truncate(mark);
+        self.invokers.retain(|e| e.1 == usize::MAX || e.1 < mark);
+    }
+
+    // -------------------------------------------------------------------------------
+    // Tauri commands.
+
+    /// Calling `name` with a command's name sends that command.
+    fn is_invoker(&self, name: &str) -> bool {
+        let local = self.shadow.iter().rposition(|n| *n == name);
+        match self.invokers.iter().rev().find(|e| e.0 == name) {
+            // The binding that is an invoker is the one in sight.
+            Some(&(_, at)) if at != usize::MAX => local == Some(at),
+            Some(_) => local.is_none(),
+            None => {
+                local.is_none()
+                    && self.facts.imports.iter().any(|i| {
+                        i.kind == ImportKind::Static
+                            && is_tauri_api(&i.specifier)
+                            && i.names
+                                .iter()
+                                .any(|n| n.name == "invoke" && n.local() == name)
+                    })
+            }
+        }
+    }
+
+    /// `f` only passes its first parameter on to an invoker: `(cmd, args) => invoke(cmd, args)`.
+    fn wraps_invoker(&self, f: Node) -> bool {
+        let first = f
+            .child_by_field_name("parameter")
+            .or_else(|| {
+                let p = children(f.child_by_field_name("parameters")?).next()?;
+                p.child_by_field_name("pattern").or(Some(p))
+            })
+            .filter(|p| p.kind() == "identifier");
+        let (Some(first), Some(body)) = (first, f.child_by_field_name("body")) else {
+            return false;
+        };
+        let mut e = body;
+        if e.kind() == "statement_block" {
+            let mut st = children(e);
+            match (st.next(), st.next()) {
+                (Some(one), None) => match children(one).next() {
+                    Some(v)
+                        if matches!(one.kind(), "return_statement" | "expression_statement") =>
+                    {
+                        e = v
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        while matches!(e.kind(), "await_expression" | "parenthesized_expression") {
+            match children(e).next() {
+                Some(v) => e = v,
+                None => return false,
+            }
+        }
+        if e.kind() != "call_expression" {
+            return false;
+        }
+        let callee = e.child_by_field_name("function");
+        let arg = e
+            .child_by_field_name("arguments")
+            .and_then(|a| children(a).next());
+        // The parameter hides an outer invoker of the same name while the body is read.
+        matches!((callee, arg), (Some(c), Some(a))
+            if c.kind() == "identifier"
+                && a.kind() == "identifier"
+                && self.text(a) == self.text(first)
+                && self.text(c) != self.text(first)
+                && self.is_invoker(self.text(c)))
+    }
+
+    /// A declarator that makes its name an invoker: a wrapper, or
+    /// `const { invoke } = await import("@tauri-apps/api/core")`. `top`: at file level.
+    fn note_invoker(&mut self, d: Node, top: bool) {
+        let (Some(name), Some(value)) = (
+            d.child_by_field_name("name"),
+            d.child_by_field_name("value"),
+        ) else {
+            return;
+        };
+        let mut names: Vec<&'s str> = Vec::new();
+        if name.kind() == "identifier" && is_lambda(value) && self.wraps_invoker(value) {
+            names.push(self.text(name));
+        } else if name.kind() == "object_pattern"
+            && value.kind() == "await_expression"
+            && let Some(call) = children(value).next()
+            && call.kind() == "call_expression"
+            && call
+                .child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "import")
+            && self.literal_arg(call).is_some_and(is_tauri_api)
+        {
+            for p in children(name) {
+                match p.kind() {
+                    "shorthand_property_identifier_pattern" if self.text(p) == "invoke" => {
+                        names.push("invoke")
+                    }
+                    "pair_pattern" => {
+                        let key = p.child_by_field_name("key").map(|k| self.text(k));
+                        let v = p.child_by_field_name("value");
+                        if let (Some("invoke"), Some(v)) =
+                            (key, v.filter(|v| v.kind() == "identifier"))
+                        {
+                            names.push(self.text(v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for n in names {
+            let at = if top {
+                Some(usize::MAX)
+            } else {
+                self.shadow.iter().rposition(|x| *x == n)
+            };
+            if let Some(at) = at {
+                self.invokers.push((n, at));
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------------
     // Main pass.
 
@@ -464,7 +616,7 @@ impl<'s> Ex<'s> {
                         self.visit(c, &cx.nested());
                     }
                 }
-                self.shadow.truncate(mark);
+                self.unshadow(mark);
             }
             "for_in_statement" => {
                 let left = n.child_by_field_name("left");
@@ -542,22 +694,56 @@ impl<'s> Ex<'s> {
     fn function_inside(&mut self, f: Node, cx: &Cx) {
         let mark = self.shadow.len();
         let name = f.child_by_field_name("name");
+        // `load().then((value) => …)`: the callback gets what the promise holds.
+        let settled = self.then_value(f);
         if let Some(p) = f.child_by_field_name("parameter") {
             self.shadow_pattern(p);
             let at = (crate::util::line(f), crate::util::end_line(f));
-            self.bind(p, None, cx, at);
+            self.bind(p, settled.clone(), cx, at);
         }
         for c in children(f) {
             if Some(c) == name && f.kind() != "method_definition" {
                 continue;
             }
             match c.kind() {
-                "formal_parameters" => self.parameters(c, cx),
+                "formal_parameters" => self.parameters(c, cx, settled.as_deref()),
                 _ if f.child_by_field_name("parameter") == Some(c) => {}
                 _ => self.visit(c, cx),
             }
         }
-        self.shadow.truncate(mark);
+        self.unshadow(mark);
+    }
+
+    /// For the first callback of `promise.then(…)`: `=` and the awaited promise.
+    fn then_value(&self, f: Node) -> Option<String> {
+        let args = f.parent().filter(|p| p.kind() == "arguments")?;
+        if children(args).next() != Some(f) {
+            return None;
+        }
+        let call = args.parent().filter(|c| c.kind() == "call_expression")?;
+        let callee = call
+            .child_by_field_name("function")
+            .filter(|c| c.kind() == "member_expression")?;
+        if self.text(callee.child_by_field_name("property")?) != "then" {
+            return None;
+        }
+        let ty = self.value_type(callee.child_by_field_name("object")?)?;
+        (ty.starts_with('=') && ty.len() <= 150).then(|| format!("{ty}.await"))
+    }
+
+    /// The promises of `await Promise.all([a, b])`, in order.
+    fn all_of<'t>(&self, v: Node<'t>) -> Option<Vec<Node<'t>>> {
+        let call = (v.kind() == "await_expression")
+            .then(|| children(v).next())
+            .flatten()
+            .filter(|c| c.kind() == "call_expression")?;
+        let f = call.child_by_field_name("function")?;
+        if self.text(f) != "Promise.all" {
+            return None;
+        }
+        let mut args = children(call.child_by_field_name("arguments")?);
+        let list = args.next().filter(|a| a.kind() == "array")?;
+        args.next().is_none().then(|| children(list).collect())
     }
 
     /// Type text of a `type_annotation` (or a bare type), whitespace collapsed.
@@ -570,7 +756,23 @@ impl<'s> Ex<'s> {
     fn bind(&mut self, pat: Node, ty: Option<String>, cx: &Cx, at: (u32, u32)) {
         let owner = cx.callable.as_deref().map(str::to_string);
         match pat.kind() {
-            "identifier" => self.types.var(owner, self.text(pat), ty, at),
+            "identifier" => self.types.var_or_bound(owner, self.text(pat), ty, at),
+            // `[a, { b }]`: nothing is known about the members of a list.
+            "array_pattern" => {
+                for c in children(pat) {
+                    self.bind(c, None, cx, at);
+                }
+            }
+            "rest_pattern" => {
+                if let Some(c) = children(pat).next() {
+                    self.bind(c, None, cx, at);
+                }
+            }
+            "assignment_pattern" => {
+                if let Some(l) = pat.child_by_field_name("left") {
+                    self.bind(l, ty, cx, at);
+                }
+            }
             "object_pattern" => {
                 for c in children(pat) {
                     let (key, target) = match c.kind() {
@@ -622,13 +824,81 @@ impl<'s> Ex<'s> {
             }
             "as_expression" | "satisfies_expression" => {
                 let t = children(v).nth(1)?;
-                return Some(self.type_text(t)).filter(|t| t != "const");
+                let ty = self.type_text(t);
+                // A cast that names no type keeps the value: `run as (x: T) => U` is `run`.
+                if is_function_type(&ty) || matches!(ty.as_str(), "const" | "unknown" | "any") {
+                    return self.value_type(children(v).next()?);
+                }
+                return Some(ty);
+            }
+            "parenthesized_expression" => return self.value_type(children(v).next()?),
+            // `override ?? start`: one or the other. Each side is kept when it is simple.
+            "binary_expression"
+                if v.child_by_field_name("operator")
+                    .is_some_and(|o| matches!(o.kind(), "??" | "||")) =>
+            {
+                let side = |n: Option<Node>| -> Option<String> {
+                    let mut out = String::new();
+                    self.simple(n?, &mut out, 0)?;
+                    Some(out)
+                };
+                let left = side(v.child_by_field_name("left"));
+                let right = side(v.child_by_field_name("right"));
+                let out = match (left, right) {
+                    (Some(l), Some(r)) => format!("={l} ?? {r}"),
+                    (None, Some(r)) => format!("=_ ?? {r}"),
+                    _ => return None,
+                };
+                return (out.len() <= 160).then_some(out);
             }
             _ => {}
         }
         let mut out = String::from("=");
         self.simple(v, &mut out, 0)?;
         (out.len() <= 160).then_some(out)
+    }
+
+    /// `name` is assigned somewhere in the file after it was declared (`x = …`, `x += …`,
+    /// `x++`, `[x, y] = …`, `for (x of …)`). `at` is any node of the file.
+    fn is_reassigned(&mut self, at: Node, name: &str) -> bool {
+        if self.reassigned.is_none() {
+            let mut root = at;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            let mut set: HashSet<&'s str> = HashSet::new();
+            let mut stack = vec![root];
+            while let Some(n) = stack.pop() {
+                let target = match n.kind() {
+                    "assignment_expression" | "augmented_assignment_expression" => {
+                        n.child_by_field_name("left")
+                    }
+                    "update_expression" => n.child_by_field_name("argument"),
+                    "for_in_statement" if n.child_by_field_name("kind").is_none() => {
+                        n.child_by_field_name("left")
+                    }
+                    _ => None,
+                };
+                // Names a pattern binds; `a.b = …` binds none.
+                let mut pats: Vec<Node> = target.into_iter().collect();
+                while let Some(p) = pats.pop() {
+                    match p.kind() {
+                        "identifier" | "shorthand_property_identifier_pattern" => {
+                            set.insert(self.text(p));
+                        }
+                        "member_expression" | "subscript_expression" => {}
+                        "pair_pattern" => pats.extend(p.child_by_field_name("value")),
+                        "assignment_pattern" | "object_assignment_pattern" => {
+                            pats.extend(p.child_by_field_name("left"))
+                        }
+                        _ => pats.extend(children(p)),
+                    }
+                }
+                stack.extend(children(n));
+            }
+            self.reassigned = Some(set);
+        }
+        self.reassigned.as_ref().is_some_and(|s| s.contains(name))
     }
 
     /// An expression of names, members and calls, without arguments.
@@ -644,8 +914,14 @@ impl<'s> Ex<'s> {
                 out.push_str(self.text(e.child_by_field_name("property")?));
             }
             "call_expression" => {
-                self.simple(e.child_by_field_name("function")?, out, depth + 1)?;
-                out.push_str("()");
+                let f = e.child_by_field_name("function")?;
+                if f.kind() == "import" {
+                    // `=import("./x.js")`: the module it loads.
+                    out.push_str(&self.import_text(e)?[1..]);
+                } else {
+                    self.simple(f, out, depth + 1)?;
+                    out.push_str("()");
+                }
             }
             "await_expression" => {
                 self.simple(children(e).next()?, out, depth + 1)?;
@@ -659,12 +935,74 @@ impl<'s> Ex<'s> {
         Some(())
     }
 
+    /// What a function returns: its declared type, or for a function that only returns one
+    /// expression (`const load = () => import("./x.js")`) `=` and that expression.
     fn returns(&mut self, f: Node, qn: &str) {
         if let Some(r) = f.child_by_field_name("return_type") {
             let ty = self.type_text(r);
             let ln = crate::util::line(r);
             self.types.member(TypeFactKind::Returns, qn, "", &ty, ln);
+            return;
         }
+        let Some(body) = f.child_by_field_name("body") else {
+            return;
+        };
+        let value = if body.kind() == "statement_block" {
+            let mut st = children(body);
+            match (st.next(), st.next()) {
+                (Some(r), None) if r.kind() == "return_statement" => children(r).next(),
+                _ => None,
+            }
+        } else {
+            Some(body)
+        };
+        let Some(value) = value else { return };
+        let ty = match self.import_text(value) {
+            Some(t) => Some(t),
+            // A generator or an async function returns something else than its expression.
+            None if has_token(f, "async") || has_token(f, "*") => None,
+            None => self
+                .value_type(value)
+                .filter(|t| t.starts_with('='))
+                .filter(|t| !self.binds_param(f, crate::util::head_name(&t[1..]))),
+        };
+        if let Some(ty) = ty {
+            let ln = crate::util::line(value);
+            self.types.member(TypeFactKind::Returns, qn, "", &ty, ln);
+        }
+    }
+
+    /// A parameter of `f` is called `name`.
+    fn binds_param(&self, f: Node, name: &str) -> bool {
+        let params = f
+            .child_by_field_name("parameters")
+            .or_else(|| f.child_by_field_name("parameter"));
+        let mut stack: Vec<Node> = params.into_iter().collect();
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => {
+                    if self.text(n) == name {
+                        return true;
+                    }
+                }
+                "type_annotation" => {}
+                _ => stack.extend(children(n)),
+            }
+        }
+        false
+    }
+
+    /// `=import("./x.js")` for `import("./x.js")`, awaited or not: the module it loads.
+    fn import_text(&self, mut e: Node) -> Option<String> {
+        while matches!(e.kind(), "await_expression" | "parenthesized_expression") {
+            e = children(e).next()?;
+        }
+        let is_import = e.kind() == "call_expression"
+            && e.child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "import");
+        let spec = is_import.then(|| self.literal_arg(e)).flatten()?;
+        (spec.len() <= 140 && !spec.contains(['"', '(', ')']))
+            .then(|| format!("=import(\"{spec}\")"))
     }
 
     /// Fields of an interface body or an object type.
@@ -680,12 +1018,16 @@ impl<'s> Ex<'s> {
         }
     }
 
-    fn parameters(&mut self, list: Node, cx: &Cx) {
+    /// `first` is what the first parameter holds when it has no declared type.
+    fn parameters(&mut self, list: Node, cx: &Cx, first: Option<&str>) {
         let f = list.parent().unwrap_or(list);
         let at = (crate::util::line(f), crate::util::end_line(f));
-        for p in children(list) {
+        for (i, p) in children(list).enumerate() {
             if let Some(pat) = p.child_by_field_name("pattern") {
-                let ty = p.child_by_field_name("type").map(|t| self.type_text(t));
+                let ty = p
+                    .child_by_field_name("type")
+                    .map(|t| self.type_text(t))
+                    .or_else(|| first.filter(|_| i == 0).map(str::to_string));
                 if f.kind() == "method_definition"
                     && children(p).any(|c| c.kind() == "accessibility_modifier")
                     && let (Some(ty), Some((class, _))) =
@@ -740,6 +1082,7 @@ impl<'s> Ex<'s> {
                 self.visit(c, &cx.nested());
             }
         }
+        self.note_invoker(d, cx.top);
     }
 
     /// `const api = { open, close: shut }` at top level: each member stands for a function
@@ -809,6 +1152,36 @@ impl<'s> Ex<'s> {
         };
         let scope = d.parent().and_then(|p| p.parent()).unwrap_or(d);
         let at = (crate::util::line(d), crate::util::end_line(scope));
+        // `const [a, { b }] = await Promise.all([x(), import("./y.js")])`: each name gets its
+        // own promise's value.
+        if name.kind() == "array_pattern"
+            && d.child_by_field_name("type").is_none()
+            && let Some(all) = d.child_by_field_name("value").and_then(|v| self.all_of(v))
+        {
+            for (pat, value) in children(name).zip(all) {
+                let ty = self
+                    .value_type(value)
+                    .filter(|t| t.starts_with('=') && t.len() <= 150)
+                    .map(|t| format!("{t}.await"));
+                self.bind(pat, ty, cx, at);
+            }
+            return;
+        }
+        // `let run = start`: `run` stands for `start` only while nothing assigns it again.
+        let is_const = d.parent().is_some_and(|p| {
+            p.child_by_field_name("kind")
+                .is_some_and(|k| k.kind() == "const")
+        });
+        if !is_const
+            && name.kind() == "identifier"
+            && ty
+                .as_deref()
+                .is_some_and(|t| t.starts_with('=') && !t.contains('('))
+            && self.is_reassigned(d, self.text(name))
+        {
+            let owner = cx.callable.as_deref().map(str::to_string);
+            return self.types.var_unknown(owner, self.text(name), at);
+        }
         self.bind(name, ty, cx, at);
     }
 
@@ -992,6 +1365,7 @@ impl<'s> Ex<'s> {
                     self.visit(t, &cx.inside(&qn, false));
                 }
                 self.function_inside(v, &cx.inside(&qn, true));
+                self.note_invoker(d, true);
                 continue;
             }
             if cx.top
@@ -1474,9 +1848,64 @@ impl<'s> Ex<'s> {
                     .map(|o| short(self.text(o), 200));
                 (string_value(idx, self.src).to_string(), recv)
             }
+            // `(routed ? sendRouted : send)(…)` calls one of the two: each is a possible call.
+            "parenthesized_expression" if !is_new => {
+                let choice = children(callee)
+                    .next()
+                    .filter(|c| c.kind() == "ternary_expression");
+                let sides = choice.into_iter().flat_map(|c| {
+                    [
+                        c.child_by_field_name("consequence"),
+                        c.child_by_field_name("alternative"),
+                    ]
+                });
+                for side in sides.flatten() {
+                    let (name, receiver) = match side.kind() {
+                        "identifier" => (self.text(side).to_string(), None),
+                        "member_expression" => {
+                            let (Some(p), Some(o)) = (
+                                side.child_by_field_name("property"),
+                                side.child_by_field_name("object"),
+                            ) else {
+                                continue;
+                            };
+                            (self.text(p).to_string(), Some(short(self.text(o), 200)))
+                        }
+                        _ => continue,
+                    };
+                    self.facts.calls.push(CallFact {
+                        caller: cx.callable.as_deref().map(str::to_string),
+                        callee: short(self.text(side), 200),
+                        name,
+                        receiver,
+                        line: crate::util::line(side),
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         let text = short(self.text(callee), 200);
+        // `invoke("open_repo", …)`: a command sent by its name.
+        if !is_new
+            && receiver.is_none()
+            && callee.kind() == "identifier"
+            && let Some(first) = n
+                .child_by_field_name("arguments")
+                .and_then(|a| children(a).next())
+            && (first.kind() == "string"
+                || (first.kind() == "template_string"
+                    && children(first).all(|c| c.kind() == "string_fragment")))
+            && self.is_invoker(&name)
+        {
+            self.facts.commands.push(CommandFact {
+                name: string_value(first, self.src).to_string(),
+                handler: false,
+                symbol: cx.callable.as_deref().map(str::to_string),
+                via: name.clone(),
+                line: crate::util::line(n),
+            });
+        }
         self.facts.calls.push(CallFact {
             caller: cx.callable.as_deref().map(str::to_string),
             callee: if is_new { format!("new {text}") } else { text },

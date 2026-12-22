@@ -58,6 +58,9 @@ describe("wording", () => {
     expect(lastName("a::b::Engine.open")).toBe("open");
     const p = (name: string, typeText: string | null = null) => ({ name, typeText, default: null, rest: false, optional: false });
     expect(callText({ target: fn("x.rs#Engine.open", { params: [p("&self"), p("path")] }), item: call("x.rs#o") })).toBe("open(path)");
+    expect(callText({ target: fn("x.rs#Engine.open", { owner: "Engine", params: [p("path")] }), item: call("x.rs#o") })).toBe("Engine::open(path)");
+    expect(callText({ target: fn("x.rs#tests.Engine.new", { owner: "tests.Engine" }), item: call("x.rs#o") })).toBe("Engine::new()");
+    expect(callText({ target: fn("x.ts#Store.save", { owner: "Store" }), item: call("x.ts#o") })).toBe("save()");
     expect(paramText(fn("x#y", { params: ["alpha", "beta", "gamma"].map((n) => p(n)) }), 13)).toBe("alpha, …");
     expect(paramText(fn("x#y", { params: [p("{ aaaaaaaaa, bbbbbbbb }")] }))).toBe("{…}");
   });

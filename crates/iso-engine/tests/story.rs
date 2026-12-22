@@ -146,11 +146,14 @@ fn ts_names_from_an_awaited_import() {
              export function promise() { const p = import('./lock.js'); p.acquire() }\n",
         ),
     ]);
-    // `open` is two functions, so neither is claimed; a promise has no `acquire`.
+    // `open` is two functions, each from the module its own function loads; a promise has no
+    // `acquire`.
     assert_eq!(
         edges(&r.e),
         [
             "src/use.ts#named -> src/lock.ts#acquire",
+            "src/use.ts#one -> src/lock.ts#open",
+            "src/use.ts#other -> src/door.ts#open",
             "src/use.ts#renamed -> src/lock.ts#acquire",
             "src/use.ts#whole -> src/lock.ts#acquire",
         ]

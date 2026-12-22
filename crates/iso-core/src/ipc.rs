@@ -814,6 +814,8 @@ ipc! {
         pub crumbs: Vec<ScopeCrumb>,
         /// First sentence of the folder's README or module doc, if any.
         pub doc: Option<String>,
+        /// The file that `doc` was read from.
+        pub doc_from: Option<String>,
         /// Parts of the folder, users first and foundations last (row, then size).
         pub boxes: Vec<ScopeBox>,
         pub links: Vec<ScopeLink>,
@@ -826,6 +828,31 @@ ipc! {
         pub other_files: u32,
         /// Share (0 to 1) of import weight between the boxes that goes against the order.
         pub upward: f32,
+        /// Parts of the folder that got no box, most important first (at most 40).
+        pub rest: Vec<ScopeRest>,
+        /// All the parts without a box, those not listed in `rest` included.
+        pub rest_parts: u32,
+        pub rest_files: u32,
+        pub rest_lines: u32,
+        /// Opens every part without a box, by name.
+        pub rest_id: Option<String>,
+        /// Links between a box and a part listed in `rest`, strongest first.
+        pub rest_links: Vec<ScopeLink>,
+        /// Program starts, commands and handlers in the repo: the flows that `ScopeBox::flows`
+        /// counts.
+        pub flows: u32,
+    }
+
+    /// A part of a folder that the map names but does not draw.
+    pub struct ScopeRest {
+        /// What to ask `get_scope` for (a file: its path).
+        pub id: String,
+        pub name: String,
+        pub kind: ScopeKind,
+        pub files: u32,
+        pub lines: u32,
+        /// Flows that pass it (see `ScopeBox::flows`).
+        pub flows: u32,
     }
 
     pub struct ScopeCrumb {
@@ -845,6 +872,15 @@ ipc! {
         /// Tests under this part.
         pub test_files: u32,
         pub doc: Option<String>,
+        /// The file that `doc` was read from: a README, a module's first comment, a manifest.
+        pub doc_from: Option<String>,
+        /// For a folder: the names of its main parts, most important first (at most 6).
+        pub parts: Vec<String>,
+        /// Flows that pass it: of all the program starts, commands and handlers of the repo,
+        /// those that reach code in here within five calls.
+        pub flows: u32,
+        /// A program starts in it.
+        pub starts: bool,
         /// The functions and types the rest of the repo uses most (at most 5).
         pub key_symbols: Vec<ScopeSymbol>,
         /// For groups: the paths inside (at most 400).
@@ -872,8 +908,18 @@ ipc! {
         pub imports: u32,
         /// Resolved calls.
         pub calls: u32,
+        /// Links of other kinds than an import or a plain call, such as a command sent to
+        /// another process. Empty for most links.
+        pub other: Vec<ScopeLinkKind>,
         /// Goes against the reading order: from a lower row to a higher one, or in a cycle.
         pub upward: bool,
+    }
+
+    /// How many times one part reaches another in a way that is not an import or a plain call.
+    pub struct ScopeLinkKind {
+        /// The kind as the index names it: `command` for a Tauri command.
+        pub kind: String,
+        pub count: u32,
     }
 
     pub struct ScopeOutside {
@@ -890,6 +936,8 @@ ipc! {
         /// Imported names, or the called function.
         pub names: Vec<String>,
         pub call: bool,
+        /// For a link that is neither an import nor a plain call: its kind (`command`).
+        pub kind: Option<String>,
     }
 
     /// Returned by `get_entry_points`: where a reader can start.
@@ -902,6 +950,8 @@ ipc! {
         pub doc: Option<String>,
         /// Folders that a trace of three calls reaches.
         pub reach: u32,
+        /// For kind `used`: callers outside the folder asked about.
+        pub used_by: u32,
     }
 
     // ---------- story: one function's calls across files ----------
@@ -1088,7 +1138,7 @@ ipc_enum! {
     pub enum AiTask { Summaries, Modules, Architecture, Review }
     pub enum AiRequestState { Running, Done, Failed }
     pub enum ScopeKind { Folder, File, Group }
-    pub enum EntryKind { Main, Command, Handler, Export }
+    pub enum EntryKind { Main, Command, Handler, Export, Used }
     pub enum StoryResolution { Repo, External, Unknown }
     pub enum ChapterKind { Core, Support, Tests, Config, Docs }
     pub enum DiagramKind { Sequence, Dataflow, Architecture }

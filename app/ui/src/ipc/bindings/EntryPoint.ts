@@ -8,4 +8,8 @@ export type EntryPoint = { symbol: string, path: string, unit: string, line: num
 /**
  * Folders that a trace of three calls reaches.
  */
-reach: number, };
+reach: number, 
+/**
+ * For kind `used`: callers outside the folder asked about.
+ */
+usedBy: number, };

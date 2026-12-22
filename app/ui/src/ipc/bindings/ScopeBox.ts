@@ -16,6 +16,23 @@ row: number, files: number, lines: number,
  */
 testFiles: number, doc: string | null, 
 /**
+ * The file that `doc` was read from: a README, a module's first comment, a manifest.
+ */
+docFrom: string | null, 
+/**
+ * For a folder: the names of its main parts, most important first (at most 6).
+ */
+parts: Array<string>, 
+/**
+ * Flows that pass it: of all the program starts, commands and handlers of the repo,
+ * those that reach code in here within five calls.
+ */
+flows: number, 
+/**
+ * A program starts in it.
+ */
+starts: boolean, 
+/**
  * The functions and types the rest of the repo uses most (at most 5).
  */
 keySymbols: Array<ScopeSymbol>, 

@@ -2,19 +2,24 @@
 //!
 //! - `classify`: code, test or something else, by path;
 //! - `data`: the index in memory;
-//! - `parts`: a folder cut into at most 16 boxes, and the ids of groups;
+//! - `parts`: a folder cut into at most 16 boxes and a list of what got none, and the ids of
+//!   groups;
+//! - `rank`: what makes a part matter beside its size: flows, links to its neighbours, a
+//!   program start;
 //! - `manifests`: which packages of the repo depend on which;
 //! - `docs`: the sentence that says what a part is for;
 //! - `store`: those tables in a file, for the next start;
-//! - `entries`: where a reader can start.
+//! - `entries`: where a reader can start, and which files each start runs through.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 use anyhow::{Result, bail};
+use iso_core::Language;
 use iso_core::ipc::{
-    LinkEvidence, ScopeBox, ScopeCrumb, ScopeKind, ScopeLink, ScopeOutside, ScopeSymbol, ScopeView,
+    LinkEvidence, ScopeBox, ScopeCrumb, ScopeKind, ScopeLink, ScopeLinkKind, ScopeOutside,
+    ScopeRest, ScopeSymbol, ScopeView,
 };
 use iso_graph::order::{Arc, arrange};
 use iso_index::rusqlite::Connection;
@@ -27,6 +32,7 @@ mod docs;
 mod entries;
 mod manifests;
 mod parts;
+mod rank;
 mod store;
 
 use classify::Class;
@@ -40,15 +46,24 @@ const MAX_OUTSIDE: usize = 8;
 const MAX_KEY_SYMBOLS: usize = 5;
 const MAX_MEMBERS: usize = 400;
 const MAX_EVIDENCE: usize = 60;
+/// Parts without a box that a view names. With the boxes this stays under the 60 things that a
+/// view may draw.
+const MAX_REST: usize = 40;
+const MAX_REST_LINKS: usize = 400;
+/// Names of a folder's main parts, for a box that has no sentence of its own.
+const MAX_PART_NAMES: usize = 6;
+/// A call from one language into another crosses a process or a binding: it is shown as a link
+/// of this kind, not as a plain call.
+const CROSS_LANGUAGE: &str = "cross-language";
 /// Imports read to find what a box is used for, when calls do not say.
 const MAX_PAIRS: usize = 200;
 /// No part: the file is not shown.
-const NONE: u8 = u8::MAX;
+const NONE: u16 = u16::MAX;
 
 /// Which part each file of a folder is in.
 struct Labels {
     all: Range<usize>,
-    of: Vec<u8>,
+    of: Vec<u16>,
 }
 
 impl Labels {
@@ -57,7 +72,7 @@ impl Labels {
         for (i, p) in parts.iter().enumerate() {
             for f in p.members().iter().flat_map(|m| m.files.clone()) {
                 if d.classes[f] <= level {
-                    of[f - folder.start] = i as u8;
+                    of[f - folder.start] = i as u16;
                 }
             }
         }
@@ -85,12 +100,39 @@ impl Labels {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Link {
     /// Pairs of files where one imports the other, or calls it without an import.
     pairs: u32,
     imports: u32,
     calls: u32,
+    /// Links of other kinds: (kind, how many).
+    other: Vec<(String, u32)>,
+}
+
+impl Link {
+    fn add(&mut self, kind: &str) {
+        match self.other.iter_mut().find(|k| k.0 == kind) {
+            Some(k) => k.1 += 1,
+            None => self.other.push((kind.to_string(), 1)),
+        }
+    }
+}
+
+/// Languages that call each other directly.
+fn family(l: Language) -> u8 {
+    use Language::*;
+    match l {
+        TypeScript | Tsx | JavaScript | Jsx | Html => 0,
+        C | Cpp => 1,
+        Java | Kotlin => 2,
+        other => 3 + other as u8,
+    }
+}
+
+/// A call between these two files is not a plain call.
+fn crosses(d: &Data, from: usize, to: usize) -> bool {
+    family(d.langs[from]) != family(d.langs[to])
 }
 
 /// Links between parts and to the outside, counted once per pair of files.
@@ -136,12 +178,27 @@ fn traffic(d: &Data, labels: &Labels, parts: usize, level: Class) -> Traffic {
         }
         for s in d.symbols_of(f) {
             for &to in d.calls.out.row(s) {
-                if let Some(b) = labels.get(d.symbols[to as usize].file as usize)
+                let to = d.symbols[to as usize].file as usize;
+                if let Some(b) = labels.get(to)
                     && b != a
                 {
-                    t.links.entry((a, b)).or_default().calls += 1;
+                    let l = t.links.entry((a, b)).or_default();
+                    match crosses(d, f, to) {
+                        true => l.add(CROSS_LANGUAGE),
+                        false => l.calls += 1,
+                    }
                 }
             }
+        }
+    }
+    for &(from, to, kind) in &d.across {
+        if let (Some(a), Some(b)) = (labels.get(from as usize), labels.get(to as usize))
+            && a != b
+            && d.classes[from as usize] <= level
+            && d.classes[to as usize] <= level
+        {
+            let l = t.links.entry((a, b)).or_default();
+            l.add(&d.kinds[kind as usize]);
         }
     }
     t
@@ -180,21 +237,40 @@ impl Engine {
 
     /// The parts of one folder and the links between them.
     pub fn scope(self: &std::sync::Arc<Self>, path: &str) -> Result<ScopeView> {
+        self.scope_showing(path, &[])
+    }
+
+    /// [`Engine::scope`], with boxes for the parts in `show` that would have got none.
+    pub fn scope_showing(
+        self: &std::sync::Arc<Self>,
+        path: &str,
+        show: &[String],
+    ) -> Result<ScopeView> {
         let d = self.scope_data()?;
         let path = path.trim_matches('/');
-        if let Some(v) = d.views.lock().get(path) {
+        let mut show: Vec<String> = show.iter().map(|p| p.trim_matches('/').into()).collect();
+        show.sort_unstable();
+        show.dedup();
+        let key = format!("{path}\n{}", show.join("\n"));
+        if let Some(v) = d.views.lock().get(&key) {
             return Ok((**v).clone());
         }
-        let v = self.view_of(&d, path)?;
-        d.views
-            .lock()
-            .insert(path.to_string(), std::sync::Arc::new(v.clone()));
+        let v = self.view_of(&d, path, show)?;
+        d.views.lock().insert(key, std::sync::Arc::new(v.clone()));
         Ok(v)
     }
 
-    fn view_of(&self, d: &Data, path: &str) -> Result<ScopeView> {
-        let at = self.place(d, path)?;
-        let parts = parts::partition(&at);
+    fn view_of(&self, d: &Data, path: &str, show: Vec<String>) -> Result<ScopeView> {
+        let mut at = self.place(d, path)?;
+        at.show = show;
+        // Every view says which flows pass its boxes, also where nothing had to be chosen.
+        parts::measure(d, &mut at);
+        let cut = parts::cut(&at);
+        let shown = cut.boxes.len();
+        let rest_id = parts::rest_group(&at, &cut.rest).map(|g| g.0);
+        // Boxes first, then what got none: those are parts too, only not drawn.
+        let mut parts = cut.boxes;
+        parts.extend(cut.rest);
         let folder = if at.is_file {
             at.children[0].files.clone()
         } else {
@@ -210,22 +286,28 @@ impl Engine {
                 Link {
                     pairs: 1,
                     imports: 1,
-                    calls: 0,
+                    ..Default::default()
                 }
             });
         }
 
+        let drawn = |k: &(usize, usize)| k.0 < shown && k.1 < shown;
         let mut arcs: Vec<Arc> = t
             .links
             .iter()
-            // Pairs of files decide; the number of calls only breaks a tie.
-            .map(|(&(a, b), l)| (a, b, l.pairs as u64 * 64 + l.calls.min(63) as u64))
+            .filter(|(k, _)| drawn(k))
+            // Pairs of files decide; the number of calls only breaks a tie. A link of another
+            // kind alone (a command sent to another process) counts as one pair.
+            .map(|(&(a, b), l)| {
+                let pairs = l.pairs.max(u32::from(!l.other.is_empty())) as u64;
+                (a, b, pairs * 64 + l.calls.min(63) as u64)
+            })
             .collect();
         arcs.sort_unstable();
         // By size in steps and path, so that a small edit does not change the order.
-        let mut by_id: Vec<usize> = (0..parts.len()).collect();
+        let mut by_id: Vec<usize> = (0..shown).collect();
         // Runs of names read best by name.
-        let runs = parts.iter().all(|p| p.id().contains(".."));
+        let runs = shown > 0 && parts[..shown].iter().all(|p| p.id().contains(".."));
         let size = |i: usize| {
             if runs {
                 return std::cmp::Reverse(0);
@@ -235,7 +317,7 @@ impl Engine {
             std::cmp::Reverse(lines.max(1).ilog2())
         };
         by_id.sort_by_key(|&i| (size(i), parts[i].id()));
-        let mut place_of = vec![0; parts.len()];
+        let mut place_of = vec![0; shown];
         for (i, &p) in by_id.iter().enumerate() {
             place_of[p] = i;
         }
@@ -244,10 +326,10 @@ impl Engine {
             .map(|&(a, b, w)| (place_of[a], place_of[b], w))
             .collect();
         let low: Vec<bool> = by_id.iter().map(|&p| t.fan_in[p] > t.fan_out[p]).collect();
-        let order = arrange(parts.len(), &sorted, &low);
+        let order = arrange(shown, &sorted, &low);
 
-        let keys = self.key_symbols(d, &labels, parts.len(), at.level)?;
-        let mut boxes: Vec<ScopeBox> = parts
+        let keys = self.key_symbols(d, &labels, shown, at.level)?;
+        let mut boxes: Vec<ScopeBox> = parts[..shown]
             .iter()
             .zip(keys)
             .enumerate()
@@ -262,22 +344,75 @@ impl Engine {
             .collect();
         let lines = |b: &ScopeBox| std::cmp::Reverse(if runs { 0 } else { b.lines });
         boxes.sort_by(|a, b| (a.row, lines(a), &a.id).cmp(&(b.row, lines(b), &b.id)));
+        let link = |a: usize, b: usize, l: &Link, upward: bool| ScopeLink {
+            from: parts[a].id().to_string(),
+            to: parts[b].id().to_string(),
+            imports: l.imports,
+            calls: l.calls,
+            other: (l.other.iter())
+                .map(|(kind, count)| ScopeLinkKind {
+                    kind: kind.clone(),
+                    count: *count,
+                })
+                .collect(),
+            upward,
+        };
+        let by_weight = |a: &ScopeLink, b: &ScopeLink| {
+            let w = |l: &ScopeLink| {
+                (
+                    l.imports,
+                    l.calls + l.other.iter().map(|k| k.count).sum::<u32>(),
+                )
+            };
+            (w(b), &a.from, &a.to).cmp(&(w(a), &b.from, &b.to))
+        };
         let mut links: Vec<ScopeLink> = t
             .links
             .iter()
-            .map(|(&(a, b), l)| ScopeLink {
-                from: parts[a].id().to_string(),
-                to: parts[b].id().to_string(),
-                imports: l.imports,
-                calls: l.calls,
-                upward: order.is_upward(place_of[a], place_of[b]),
+            .filter(|(k, _)| drawn(k))
+            .map(|(&(a, b), l)| link(a, b, l, order.is_upward(place_of[a], place_of[b])))
+            .collect();
+        links.sort_by(by_weight);
+        // Between a box and a part that is only named.
+        let named = shown + MAX_REST;
+        let mut rest_links: Vec<ScopeLink> = t
+            .links
+            .iter()
+            .filter(|(k, _)| (k.0 < shown) != (k.1 < shown) && k.0 < named && k.1 < named)
+            .map(|(&(a, b), l)| link(a, b, l, false))
+            .collect();
+        rest_links.sort_by(by_weight);
+        rest_links.truncate(MAX_REST_LINKS);
+
+        let files_of = |p: &Part| -> (u32, u64) {
+            let ranges = p.members().iter().map(|m| &m.files);
+            ranges.fold((0, 0), |n, r| {
+                (
+                    n.0 + d.visible(r, at.level),
+                    n.1 + d.visible_lines(r, at.level),
+                )
+            })
+        };
+        let rest: Vec<ScopeRest> = parts[shown..]
+            .iter()
+            .take(MAX_REST)
+            .map(|p| {
+                let (files, lines) = files_of(p);
+                ScopeRest {
+                    id: p.id().to_string(),
+                    name: p.name().to_string(),
+                    kind: p.kind(),
+                    files,
+                    lines: lines as u32,
+                    flows: p.signals().flows,
+                }
             })
             .collect();
-        links.sort_by(|a, b| {
-            (b.imports, b.calls, &a.from, &a.to).cmp(&(a.imports, a.calls, &b.from, &b.to))
-        });
-        let shown = at.children.iter().map(|c| &c.files);
-        let count = |class| shown.clone().map(|r| d.count(r, class)).sum::<u32>();
+        let rest_size = parts[shown..].iter().map(files_of);
+        let rest_size = rest_size.fold((0, 0), |n, s| (n.0 + s.0, n.1 + s.1));
+
+        let children = at.children.iter().map(|c| &c.files);
+        let count = |class| children.clone().map(|r| d.count(r, class)).sum::<u32>();
         let whole = |class| {
             if at.groups.is_empty() {
                 d.count(&folder, class)
@@ -286,13 +421,15 @@ impl Engine {
             }
         };
         let pairs = |up: bool| -> u32 {
-            let some = t.links.iter();
+            let some = t.links.iter().filter(|(k, _)| drawn(k));
             let some = some.filter(|(k, _)| !up || order.is_upward(place_of[k.0], place_of[k.1]));
             some.map(|(_, l)| l.pairs).sum()
         };
+        let (doc, doc_from) = self.place_doc(d, path, &at).unzip();
         Ok(ScopeView {
             crumbs: self.crumbs(d, &at),
-            doc: self.place_doc(d, path, &at),
+            doc,
+            doc_from,
             upward: pairs(true) as f32 / pairs(false).max(1) as f32,
             used_by: self.outside(d, &at.folder, &t.used_by),
             uses: self.outside(d, &at.folder, &t.uses),
@@ -309,15 +446,23 @@ impl Engine {
             path: at.id(),
             boxes,
             links,
+            rest_parts: (parts.len() - shown) as u32,
+            rest_files: rest_size.0,
+            rest_lines: rest_size.1 as u32,
+            rest,
+            rest_id,
+            rest_links,
+            flows: d.entries.get().map_or(0, |e| e.flows),
         })
     }
 
     fn scope_box(&self, d: &Data, p: &Part, level: Class) -> ScopeBox {
         let ranges = || p.members().iter().map(|m| &m.files);
+        let sig = p.signals();
         let mut b = ScopeBox {
             id: p.id().to_string(),
-            name: String::new(),
-            kind: ScopeKind::Group,
+            name: p.name().to_string(),
+            kind: p.kind(),
             row: 0,
             files: ranges().map(|r| d.visible(r, level)).sum(),
             lines: ranges().map(|r| d.visible_lines(r, level)).sum::<u64>() as u32,
@@ -327,35 +472,47 @@ impl Engine {
                 0
             },
             doc: None,
+            doc_from: None,
+            parts: Vec::new(),
+            flows: sig.flows,
+            starts: sig.starts,
             key_symbols: Vec::new(),
             members: Vec::new(),
             children: 0,
             fan_in: 0,
             fan_out: 0,
         };
-        match p {
-            Part::One(c) if c.dir => {
-                b.kind = ScopeKind::Folder;
-                b.name = c.name.clone();
-                b.doc = self.folder_doc(d, &c.path);
-            }
-            Part::One(c) => {
-                b.kind = ScopeKind::File;
-                b.name = c.name.clone();
-                b.doc = self.file_doc(d, c.files.start);
-            }
-            Part::Group { name, members, .. } => {
-                b.name = name.clone();
+        let doc = match p {
+            Part::One(c) if c.dir => self.folder_doc(d, &c.path),
+            Part::One(c) => self.file_doc(d, c.files.start),
+            Part::Group { members, .. } => {
                 b.members = members
                     .iter()
                     .take(MAX_MEMBERS)
                     .map(|m| m.path.clone())
                     .collect();
+                None
             }
-        }
-        if b.kind != ScopeKind::File {
-            b.children =
-                parts::resolve(d, &b.id).map_or(0, |at| parts::partition(&at).len()) as u32;
+        };
+        (b.doc, b.doc_from) = doc.unzip();
+        if b.kind != ScopeKind::File
+            && let Some(inside) = parts::resolve(d, &b.id)
+        {
+            let cut = parts::cut(&inside);
+            b.children = cut.boxes.len() as u32;
+            // What is in it says more than nothing, when its authors wrote no sentence. Never
+            // for a run of names: its own name says that already.
+            if b.doc.is_none() && b.kind == ScopeKind::Folder {
+                let names = cut.boxes.iter().filter(|p| !p.id().contains(".."));
+                let mut names: Vec<&Part> = names.collect();
+                // Folders say most; of each sort, the heaviest first.
+                names.sort_by_key(|p| {
+                    (p.kind() != ScopeKind::Folder, std::cmp::Reverse(p.weight()))
+                });
+                b.parts = (names.iter().take(MAX_PART_NAMES))
+                    .map(|p| p.name().to_string())
+                    .collect();
+            }
         }
         b
     }
@@ -371,7 +528,8 @@ impl Engine {
         let mut top: Vec<Vec<(u32, u32)>> = vec![Vec::new(); parts];
         // Outside importers of each part, for parts whose use the calls do not show.
         let mut importers: Vec<Vec<(u32, u32)>> = vec![Vec::new(); parts];
-        for (f, a) in labels.files() {
+        // Only the parts drawn: `parts` of them, the first ones.
+        for (f, a) in labels.files().filter(|l| l.1 < parts) {
             let elsewhere = |file: u32| {
                 d.classes[file as usize] <= level && labels.get(file as usize) != Some(a)
             };
@@ -500,6 +658,12 @@ impl Engine {
                     }
                 }
             }
+            let first = d.across.partition_point(|a| (a.0 as usize) < f);
+            for a in d.across[first..].iter().take_while(|a| a.0 as usize == f) {
+                if inside(&to, a.1 as usize) {
+                    *pairs.entry((a.0, a.1)).or_default() += 1;
+                }
+            }
         }
         let mut pairs: Vec<((u32, u32), u32)> = pairs.into_iter().collect();
         pairs.sort_unstable_by_key(|&(p, n)| (std::cmp::Reverse(n), p));
@@ -511,26 +675,32 @@ impl Engine {
         self.index.read(|c| {
             for &((a, b), _) in &pairs {
                 let (ia, ib) = (d.id(a as usize), d.id(b as usize));
-                let line = |line, names, call| LinkEvidence {
+                let line = |line, names, call, kind: Option<String>| LinkEvidence {
                     from_path: d.paths[a as usize].to_string(),
                     line,
                     to_path: d.paths[b as usize].to_string(),
                     names,
                     call,
+                    kind,
                 };
                 let imports = iso_index::imports_between(c, ia, ib)?;
                 let calls = iso_index::calls_between(c, ia, ib)?;
-                let weight = imports.iter().map(|i| i.1.len().max(1)).sum::<usize>() + calls.len();
+                let other = data::other_links_between(c, ia, ib)?;
+                let weight = imports.iter().map(|i| i.1.len().max(1)).sum::<usize>()
+                    + calls.len()
+                    + other.len();
+                let cross = crosses(d, a as usize, b as usize).then(|| CROSS_LANGUAGE.to_string());
                 // A few calls of each pair, so that one busy file does not hide the others.
                 found.extend(
-                    imports
-                        .into_iter()
-                        .map(|(l, names)| line(l, names, false))
+                    (imports.into_iter())
+                        .map(|(l, names)| line(l, names, false, None))
                         .chain(
-                            calls
-                                .into_iter()
-                                .take(4)
-                                .map(|(l, n)| line(l, vec![n], true)),
+                            (calls.into_iter().take(4))
+                                .map(|(l, n)| line(l, vec![n], true, cross.clone())),
+                        )
+                        .chain(
+                            (other.into_iter().take(8))
+                                .map(|(l, n, kind)| line(l, vec![n], true, Some(kind))),
                         )
                         .map(|e| (weight as u32, e)),
                 );
@@ -556,6 +726,7 @@ impl Engine {
                         to_path: p.folder.clone(),
                         names: vec![p.name.clone()],
                         call: false,
+                        kind: None,
                     };
                     found.push((0, e));
                 }

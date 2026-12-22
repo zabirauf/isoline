@@ -4,9 +4,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ScopeBox } from "../ipc/bindings/ScopeBox";
 import type { ScopeLink } from "../ipc/bindings/ScopeLink";
+import type { ScopeRest } from "../ipc/bindings/ScopeRest";
 import type { ScopeView } from "../ipc/bindings/ScopeView";
 import { fmtInt, middleEllipsis, plural } from "../lib/format";
-import { boxHolding, fitNames, fmtCompact, layoutScope, linkKey, linkWeight, neighbour, relationsOf, mainLinks, routeLinks, usersOf, type Arrow, type MapLayout, type Rect, type Route } from "../lib/scopeMap";
+import { boxHolding, boxLine, fmtCompact, kindNoun, layoutScope, linkKey, linkKind, linkWeight, neighbour, relationsOf, mainLinks, routeLinks, usersOf, type Arrow, type MapLayout, type Rect, type Route } from "../lib/scopeMap";
 
 export type LinkRef = { from: string; to: string };
 
@@ -18,8 +19,13 @@ interface Props {
   picking: boolean;
   /** Draw the links that go against the order. */
   back: boolean;
+  /** Boxes that are drawn because the reader asked for them. */
+  shown: string[];
   onSelect(id: string | null): void;
   onOpen(box: ScopeBox): void;
+  onOpenRest(part: ScopeRest): void;
+  /** Opens every part without a box, by name. */
+  onAllRest(): void;
   onLink(link: LinkRef): void;
   onPick(id: string): void;
   onOutside(path: string): void;
@@ -33,7 +39,13 @@ function sizeText(b: ScopeBox): string {
   return b.kind === "file" ? `${fmtCompact(b.lines)} lines` : `${fmtInt(b.files)} files · ${fmtCompact(b.lines)} lines`;
 }
 
-export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen, onLink, onPick, onOutside }: Props) {
+/** How a link reads: "uses", or "reaches … through commands" when no call or import joins the two. */
+function linkSays(from: string, to: string, l: ScopeLink): string {
+  const kind = linkKind(l);
+  return kind ? `${from} reaches ${to} through ${plural(linkWeight(l), kindNoun(kind, 1), kindNoun(kind))}, not by a call` : `${from} uses ${to}: ${plural(linkWeight(l), "place")}`;
+}
+
+export function ScopeMap({ view, selected, link, picking, back, shown, onSelect, onOpen, onOpenRest, onAllRest, onLink, onPick, onOutside }: Props) {
   const areaRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const ghostRef = useRef<HTMLDivElement>(null);
@@ -177,8 +189,8 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
                 const quiet = picked && r.from !== picked && r.to !== picked;
                 const s = r.tip.down ? -1 : 1;
                 return (
-                  <g key={r.key} className={`slink ${relClass(r)}${l.upward ? " up" : ""}${quiet ? " quiet" : ""}`} onClick={() => onLink({ from: r.from, to: r.to })}>
-                    <title>{`${nameOf(r.from)} uses ${nameOf(r.to)}: ${plural(linkWeight(l), "place")}`}</title>
+                  <g key={r.key} className={`slink ${relClass(r)}${l.upward ? " up" : ""}${linkKind(l) ? " kind" : ""}${quiet ? " quiet" : ""}`} onClick={() => onLink({ from: r.from, to: r.to })}>
+                    <title>{linkSays(nameOf(r.from), nameOf(r.to), l)}</title>
                     <path className="hit" d={r.d} />
                     <path className="ln" d={r.d} style={{ strokeWidth: 1 + 1.6 * Math.sqrt(linkWeight(l) / maxW) }} />
                     <path className="hd" d={`M${r.tip.x} ${r.tip.y}l-4 ${7 * s}h8z`} />
@@ -196,6 +208,11 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
               const words = b.name.length <= room(104);
               const number = words || b.name.length <= room(76);
               const cls = ["sbox", `k-${b.kind}`];
+              // The smallest boxes have one line: the sentence goes beside the name where it fits.
+              const small = layout.density === "small";
+              const beside = small ? Math.floor((r.w - 150 - b.name.length * 7.5) / 6.2) : 0;
+              const says = boxLine(b, small ? beside : Math.floor((r.w - 26) / 6.4), layout.density === "full" ? 2 : 1);
+              const inline = small && says !== null && beside >= 20;
               if (id === selected) cls.push("sel");
               if (id === came) cls.push("came");
               if (lit && !lit.has(id)) cls.push("dim");
@@ -214,7 +231,7 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
                   style={{ left: r.x, top: r.y, width: r.w, height: r.h }}
                   tabIndex={id === tabStop ? 0 : -1}
                   aria-pressed={id === selected}
-                  title={`${b.id}\n${b.doc ? b.doc + "\n" : ""}${sizeText(b)}`}
+                  title={`${b.id}\n${b.doc ? b.doc + "\n" : ""}${sizeText(b)}${says ? `\n${says.source}` : ""}${shown.includes(id) ? "\nDrawn because you asked for it" : ""}`}
                   onPointerEnter={() => setHover(id)}
                   onPointerLeave={() => setHover((h) => (h === id ? null : h))}
                   onFocus={(e) => setFocused(e.currentTarget.matches(":focus-visible") ? id : null)}
@@ -226,6 +243,12 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
                   {shared(id) > 0 && <span className="shared">used by {shared(id)} parts</span>}
                   <span className="nm">
                     <span>{middleEllipsis(b.name, Math.max(8, room(number ? 0 : 38)))}</span>
+                    {inline && (
+                      <span className="inl">
+                        {says.label && <span className="lbl">{says.label} </span>}
+                        {says.text}
+                      </span>
+                    )}
                     <span className={number ? "sz" : "sr-only"}>
                       {fmtCompact(b.lines)}
                       <span className={words ? "" : "sr-only"}> lines</span>
@@ -236,7 +259,12 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
                       </span>
                     )}
                   </span>
-                  {b.doc ? <span className="doc">{b.doc}</span> : b.keySymbols.length > 0 && <span className="doc syms">{fitNames(b.keySymbols.map((s) => s.name), Math.floor((r.w - 26) / 6.65), layout.density === "full" ? 2 : 1)}</span>}
+                  {says && !small && (
+                    <span className={`doc${says.label ? " made" : ""}`}>
+                      {says.label && <span className="lbl">{says.label} </span>}
+                      {says.names ? <span className="syms">{says.text}</span> : says.text}
+                    </span>
+                  )}
                   <span className="track" aria-hidden="true">
                     <span style={{ width: `${Math.max(1.5, (b.lines / maxLines) * 100)}%` }} />
                   </span>
@@ -245,24 +273,87 @@ export function ScopeMap({ view, selected, link, picking, back, onSelect, onOpen
             })}
           {layout?.apartY != null && (
             <div className="smap-apart" style={{ top: layout.apartY - 26 }}>
-              No links with the others
+              No calls or imports found with the others
             </div>
           )}
+          {layout &&
+            !active &&
+            !link &&
+            routes.map((r) => {
+              const l = linkOf.get(r.key);
+              const kind = l && linkKind(l);
+              if (!l || !kind) return null;
+              // Just past the box the link leaves, where no other box is.
+              const y = r.tail.y + (r.tail.down ? 15 : -15);
+              return (
+                <button key={r.key} type="button" tabIndex={-1} className="skind" style={{ left: r.tail.x, top: y }} onClick={() => onLink({ from: r.from, to: r.to })} title={`${linkSays(nameOf(r.from), nameOf(r.to), l)}. Show the lines.`}>
+                  {kindNoun(kind)}
+                </button>
+              );
+            })}
           {active &&
             routes.map((r) => {
               const l = linkOf.get(r.key);
               if (!l || (picked && r.from !== picked && r.to !== picked)) return null;
               // The number sits at the other box's end of the link.
               const at = r.from === active ? { x: r.tip.x, y: r.tip.y + (r.tip.down ? -15 : 15) } : { x: r.tail.x, y: r.tail.y + (r.tail.down ? 12 : -12) };
+              const kind = linkKind(l);
               return (
-                <button key={r.key} type="button" tabIndex={-1} className={`scount ${relClass(r)}`} style={{ left: at.x, top: at.y }} onClick={() => onLink({ from: r.from, to: r.to })} aria-label={`${nameOf(r.from)} uses ${nameOf(r.to)} in ${plural(linkWeight(l), "place")}. Show them.`} title="Show the lines">
+                <button key={r.key} type="button" tabIndex={-1} className={`scount ${relClass(r)}`} style={{ left: at.x, top: at.y }} onClick={() => onLink({ from: r.from, to: r.to })} aria-label={`${linkSays(nameOf(r.from), nameOf(r.to), l)}. Show them.`} title="Show the lines">
                   {fmtCompact(linkWeight(l))}
+                  {kind ? ` ${kindNoun(kind, linkWeight(l))}` : ""}
                 </button>
               );
             })}
         </div>
       </div>
+      <Rest view={view} selected={selected} onSelect={onSelect} onOpen={onOpenRest} onAll={onAllRest} />
       <Outside label="Uses" list={view.uses} dir={view.path} onOpen={onOutside} />
+    </div>
+  );
+}
+
+/** Names tried before the list is opened: one line of them, cut where the line ends. */
+const REST_SHORT = 12;
+
+/**
+ * The parts of the folder that have no box: named, with their size, the most important first.
+ * One line until it is opened, so that the map keeps its room. A click selects a part (the panel
+ * then offers to draw it as a box), a double click opens it.
+ */
+function Rest({ view, selected, onSelect, onOpen, onAll }: { view: ScopeView; selected: string | null; onSelect(id: string | null): void; onOpen(part: ScopeRest): void; onAll(): void }) {
+  const [open, setOpen] = useState(false);
+  // Another folder, or a part was drawn as a box: the map gets its room back.
+  useEffect(() => setOpen(false), [view.path, view.boxes.length]);
+  if (!view.rest.length) return null;
+  // The selected one stays in sight.
+  const all = open || view.rest.findIndex((r) => r.id === selected) >= REST_SHORT;
+  const list = all ? view.rest : view.rest.slice(0, REST_SHORT);
+  const unnamed = view.restParts - view.rest.length;
+  return (
+    <div className={`smap-rest${all ? " open" : ""}`} aria-label="Parts of this folder without a box">
+      <p className="caption">
+        <span>
+          Not drawn: {plural(view.restParts, "more part")}, {fmtCompact(view.restLines)} lines
+        </span>
+        {all && <span className="hint"> in {plural(view.restFiles, "file")}. Most important first. Their links are not drawn: select one to see them, or to draw it as a box.</span>}
+      </p>
+      <div className="rests">
+        {list.map((r) => (
+          <button key={r.id} type="button" data-rest={r.id} className={`rest k-${r.kind}`} aria-pressed={r.id === selected} title={`${r.id}\n${r.kind === "file" ? "" : `${plural(r.files, "file")} · `}${fmtInt(r.lines)} lines\nClick for more, double-click to open`} onClick={() => onSelect(r.id === selected ? null : r.id)} onDoubleClick={() => onOpen(r)}>
+            <span className="n">{middleEllipsis(r.name, 28)}</span>
+            <span className="sz">{fmtCompact(r.lines)}</span>
+          </button>
+        ))}
+        {all && unnamed > 0 && (
+          <button type="button" className="link-quiet accentish" onClick={onAll} title="Every part without a box, by name">
+            and {fmtInt(unnamed)} smaller ones
+          </button>
+        )}
+      </div>
+      <button type="button" className="link-quiet accentish tog" aria-expanded={all} onClick={() => (all ? (setOpen(false), onSelect(null)) : setOpen(true))}>
+        {all ? "Show fewer" : "Show all"}
+      </button>
     </div>
   );
 }

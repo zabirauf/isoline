@@ -4,12 +4,15 @@
 //! folder or file, or a folder path with patterns after it, applied one after the other:
 //!
 //! - `src/chat-*`: the files of `src` whose name starts with the word `chat`;
-//! - `src/*`: what is left of `src` beside the boxes shown for it (`src/*.*` for the files, when
-//!   folders are left over too);
+//! - `src/*`: what is left of `src` beside the boxes shown for it;
 //! - `src/*/agent..cron*`: those of them whose names sort from `agent` to `cron`.
+//!
+//! Which parts get a box is a matter of importance, not only of size: see [`cut`].
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+
+use iso_core::ipc::ScopeKind;
 
 use super::classify::Class;
 use super::data::Data;
@@ -20,8 +23,22 @@ pub(crate) const TARGET: usize = 12;
 pub(crate) const LIMIT: usize = 16;
 /// Files with a common first word that are worth a box of their own.
 const MIN_FAMILY: usize = 4;
-/// Single files kept beside folders and groups.
-const MAX_SINGLE_FILES: usize = 3;
+/// Files where a program starts that get a box whatever their size.
+const MAX_START_FILES: usize = 2;
+
+/// What a part is to the rest of its folder, beside its size (`rank`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Signals {
+    /// Flows from a program start, command or handler that pass it.
+    pub flows: u32,
+    /// How much of those flows happens in it: the sum of its share of each, in thousandths.
+    pub mass: u32,
+    /// Other parts of the folder that use it, and that it uses.
+    pub users: u32,
+    pub uses: u32,
+    /// A program starts in it.
+    pub starts: bool,
+}
 
 /// A direct child of a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +48,7 @@ pub(crate) struct Child {
     pub dir: bool,
     pub files: Range<usize>,
     pub weight: u64,
+    pub sig: Signals,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +74,34 @@ impl Part {
             Part::Group { members, .. } => members,
         }
     }
+    pub fn name(&self) -> &str {
+        match self {
+            Part::One(c) => &c.name,
+            Part::Group { name, .. } => name,
+        }
+    }
+    pub fn kind(&self) -> ScopeKind {
+        match self {
+            Part::One(c) if c.dir => ScopeKind::Folder,
+            Part::One(_) => ScopeKind::File,
+            Part::Group { .. } => ScopeKind::Group,
+        }
+    }
+    pub fn weight(&self) -> u64 {
+        self.members().iter().map(|m| m.weight).sum()
+    }
+    /// For a group: a flow that passes several of its members is counted once at least, so the
+    /// largest count of a member is what is known.
+    pub fn signals(&self) -> Signals {
+        let m = self.members();
+        Signals {
+            flows: m.iter().map(|c| c.sig.flows).max().unwrap_or(0),
+            mass: m.iter().map(|c| c.sig.mass).sum(),
+            users: m.iter().map(|c| c.sig.users).max().unwrap_or(0),
+            uses: m.iter().map(|c| c.sig.uses).max().unwrap_or(0),
+            starts: m.iter().any(|c| c.sig.starts),
+        }
+    }
 }
 
 /// What an id stands for.
@@ -73,6 +119,10 @@ pub(crate) struct Place {
     /// Inside a group of leftovers: cut it by name, not by weight again.
     rest: bool,
     pub level: Class,
+    /// The children have their signals (`rank::measure`).
+    pub measured: bool,
+    /// Children that the reader asked to see as boxes.
+    pub show: Vec<String>,
 }
 
 impl Place {
@@ -94,6 +144,7 @@ pub(crate) fn whole(d: &Data, folder: &str) -> Child {
         dir: true,
         weight: d.weight(&files, Class::Code),
         files,
+        sig: Signals::default(),
     }
 }
 
@@ -107,6 +158,8 @@ pub(crate) fn empty(folder: &str) -> Place {
         words: 0,
         rest: false,
         level: Class::Code,
+        measured: false,
+        show: Vec::new(),
     }
 }
 
@@ -138,6 +191,7 @@ pub(crate) fn children(d: &Data, folder: &str, level: Class) -> Vec<Child> {
                 dir,
                 weight: d.weight(&files, level),
                 files,
+                sig: Signals::default(),
             });
         }
         i = end;
@@ -187,6 +241,7 @@ pub(crate) fn resolve(d: &Data, id: &str) -> Option<Place> {
                 dir: false,
                 weight: d.weight(&files, level),
                 files,
+                sig: Signals::default(),
             }],
             folder,
             groups: Vec::new(),
@@ -194,6 +249,8 @@ pub(crate) fn resolve(d: &Data, id: &str) -> Option<Place> {
             words: 0,
             rest: false,
             level,
+            measured: false,
+            show: Vec::new(),
         });
     }
     let all = d.folder(&folder);
@@ -210,11 +267,25 @@ pub(crate) fn resolve(d: &Data, id: &str) -> Option<Place> {
         words: 0,
         rest: false,
         level,
+        measured: false,
+        show: Vec::new(),
     };
+    // Only where a choice is made: a folder whose parts all fit shows them all.
+    if at.children.len() > TARGET {
+        measure(d, &mut at);
+    }
     for pattern in &segments[cut..] {
         at = enter(at, pattern)?;
     }
     Some(at)
+}
+
+/// Gives the children their signals, once the flows are known.
+pub(crate) fn measure(d: &Data, at: &mut Place) {
+    if let Some(e) = d.entries.get().filter(|_| !at.measured && !at.is_file) {
+        super::rank::measure(d, e, &d.folder(&at.folder), &mut at.children, at.level);
+        at.measured = true;
+    }
 }
 
 /// Apply one pattern of a group id.
@@ -222,21 +293,12 @@ fn enter(mut at: Place, pattern: &str) -> Option<Place> {
     let id = format!("{}{pattern}", base(&at));
     let body = pattern.trim_end_matches('*');
     if pattern == "*" || pattern == "*.*" {
-        let mut left: Vec<Part> = partition(&at)
-            .into_iter()
-            .filter(|p| p.id().ends_with("/*") || p.id().ends_with("*.*") || p.id() == "*")
-            .collect();
-        // `*` also finds the files when they are the only leftovers.
-        let i = left.iter().position(|p| p.id() == id).unwrap_or(0);
-        if left.is_empty() {
-            // Nothing is grouped any more (the folder got smaller): show the folder.
+        let Some((id, name, members)) = rest_group(&at, &cut(&at).rest) else {
+            // Nothing is left over any more (the folder got smaller): show the folder.
             return Some(at);
-        }
-        let Part::Group { id, name, members } = left.swap_remove(i) else {
-            return None;
         };
-        // Leftover files still have families worth a box; what is left after that is cut by name.
-        at.rest = at.rest || members[0].dir || id.ends_with("*/*") || id.ends_with("*/*.*");
+        // What is left over is looked up by name.
+        at.rest = true;
         at.children = members;
         at.groups.push((id, name));
     } else if let Some((from, to)) = body.split_once("..") {
@@ -328,7 +390,7 @@ fn family_pattern(members: &[Child], n: usize) -> String {
     }
 }
 
-/// Files that carry the program: kept as boxes of their own when loose files are grouped.
+/// Files that carry the program by their name, for when the index knows no program start.
 fn is_entry_file(name: &str) -> bool {
     matches!(
         name.split('.').next().unwrap_or(name),
@@ -336,36 +398,78 @@ fn is_entry_file(name: &str) -> bool {
     )
 }
 
-/// Cut a place into at most [`LIMIT`] parts, [`TARGET`] when it can. All of them when they fit;
-/// otherwise the parts that matter most, families of files with a common first word, and one
-/// group for the files and one for the folders that are left.
-pub(crate) fn partition(at: &Place) -> Vec<Part> {
+/// A place cut into boxes, and what got none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cut {
+    pub boxes: Vec<Part>,
+    /// Most important first.
+    pub rest: Vec<Part>,
+}
+
+/// How much a part matters among `n` parts: its size and how many files import it (`weight`),
+/// raised by its place among the others (the share of them that it both uses and is used by)
+/// and by how much of what runs from the entry points happens in it.
+fn score(c: &Child, n: usize, most: u32) -> u64 {
+    let s = &c.sig;
+    let between =
+        ((s.users as f64 * s.uses as f64).sqrt() / n.saturating_sub(1).max(1) as f64).min(1.0);
+    let flows = if most > 0 {
+        s.mass as f64 / most as f64
+    } else {
+        0.0
+    };
+    (c.weight as f64 * (1.0 + between + flows)) as u64
+}
+
+/// Cut a place into at most [`LIMIT`] boxes, [`TARGET`] when it can, and the rest. Everything
+/// gets a box when it fits. Otherwise the boxes go to the parts that matter most ([`score`]),
+/// with families of files that share their first word counted as one part. A file where a
+/// program starts gets a box whatever its size, and so does a part that the reader asked for.
+pub(crate) fn cut(at: &Place) -> Cut {
     let all = &at.children;
-    let ones = |c: &[Child]| c.iter().cloned().map(Part::One).collect::<Vec<_>>();
+    let ones = |c: &[Child]| Cut {
+        boxes: c.iter().cloned().map(Part::One).collect(),
+        rest: Vec::new(),
+    };
     if all.len() <= TARGET || (at.rest && all.len() <= LIMIT) {
         return ones(all);
     }
     let base = base(at);
     if at.rest {
-        return by_name(all, &base);
+        return Cut {
+            boxes: by_name(all, &base),
+            rest: Vec::new(),
+        };
     }
     let (dirs, files): (Vec<Child>, Vec<Child>) = all.iter().cloned().partition(|c| c.dir);
     if all.len() <= LIMIT && files.len() < MIN_FAMILY {
         return ones(all);
     }
+    let asked = |c: &Child| at.show.contains(&c.path);
+    // With no program start known, the name of a file is the next best thing.
+    let named = !all.iter().any(|c| !c.dir && c.sig.starts);
+    let starts = |c: &Child| !c.dir && (c.sig.starts || (named && is_entry_file(&c.name)));
+    let most = all.iter().map(|c| c.sig.mass).max().unwrap_or(0);
+    let score = |c: &Child| score(c, all.len(), most);
 
-    // Families of files, if there are more files than a view can show.
-    let mut units: Vec<(u64, Part)> = Vec::new();
-    let mut loose = Vec::new();
+    // (must have a box, score, part)
+    let mut units: Vec<(bool, u64, Part)> = Vec::new();
+    let mut single: Vec<Child> = dirs;
     if files.len() > TARGET {
+        // Families of files, if there are more files than a view can show. A file that must
+        // have a box stands alone.
+        let (alone, files): (Vec<Child>, Vec<Child>) =
+            files.into_iter().partition(|c| starts(c) || asked(c));
+        single.extend(alone);
         for (_, members) in families(files, at.words) {
             if members.len() < MIN_FAMILY {
-                loose.extend(members);
+                single.extend(members);
                 continue;
             }
             let pattern = family_pattern(&members, at.words + 1);
             units.push((
-                members.iter().map(|m| m.weight).sum(),
+                false,
+                members.iter().map(score).sum(),
                 Part::Group {
                     // Not below the group shown now: the words say it all.
                     id: format!("{}{pattern}", folder_base(&at.folder)),
@@ -375,70 +479,79 @@ pub(crate) fn partition(at: &Place) -> Vec<Part> {
             ));
         }
     } else {
-        loose = files;
+        single.extend(files);
     }
-    let beside = !dirs.is_empty() || !units.is_empty();
-    units.extend(dirs.into_iter().map(|c| (c.weight, Part::One(c))));
-
-    // Loose files that matter, but not so many that they push out folders.
-    loose.sort_by(|a, b| {
-        (is_entry_file(&b.name), b.weight)
-            .cmp(&(is_entry_file(&a.name), a.weight))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    let singles = if beside { MAX_SINGLE_FILES } else { TARGET - 1 };
-    let mut left_files = loose.split_off(loose.len().min(singles));
-    units.extend(loose.into_iter().map(|c| {
-        let w = if is_entry_file(&c.name) {
-            u64::MAX
-        } else {
-            c.weight
-        };
-        (w, Part::One(c))
+    let mut start_files: Vec<&Child> = single.iter().filter(|c| starts(c)).collect();
+    start_files.sort_by(|a, b| score(b).cmp(&score(a)).then_with(|| a.name.cmp(&b.name)));
+    start_files.truncate(MAX_START_FILES);
+    let must: Vec<String> = start_files.iter().map(|c| c.path.clone()).collect();
+    units.extend(single.into_iter().map(|c| {
+        let must = asked(&c) || must.contains(&c.path);
+        (must, score(&c), Part::One(c))
     }));
+    units.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.id().cmp(b.2.id())));
 
-    units.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id().cmp(b.1.id())));
-    // Two places are kept for the leftovers.
-    let keep = if units.len() + usize::from(!left_files.is_empty()) <= TARGET {
+    // One part left over is not worth a list.
+    let keep = if units.len() <= TARGET + 1 {
         units.len()
     } else {
-        TARGET - 2
+        TARGET
     };
-    let mut left_dirs = Vec::new();
-    for (_, p) in units.split_off(keep) {
-        for m in p.members() {
-            if m.dir {
-                left_dirs.push(m.clone());
-            } else {
-                left_files.push(m.clone());
-            }
+    let mut boxes: Vec<(bool, u64, Part)> = Vec::new();
+    let mut rest = Vec::new();
+    for (i, u) in units.into_iter().enumerate() {
+        if i < keep || u.0 {
+            boxes.push(u);
+        } else {
+            rest.push(u.2);
         }
     }
-    let mut out: Vec<Part> = units.into_iter().map(|u| u.1).collect();
-    let both = left_dirs.len() > 1 && left_files.len() > 1;
-    let kept = |dir: bool| out.iter().any(|p| p.members().iter().any(|m| m.dir == dir));
-    let (more_dirs, more_files) = (kept(true), kept(false));
-    for (mut left, pattern, noun, more) in [
-        (left_dirs, "*", "folders", more_dirs),
-        (
-            left_files,
-            if both { "*.*" } else { "*" },
-            "files",
-            more_files,
-        ),
-    ] {
-        if left.len() < 2 {
-            out.extend(left.into_iter().map(Part::One));
-            continue;
-        }
-        left.sort_by(|a, b| a.name.cmp(&b.name));
-        out.push(Part::Group {
-            id: format!("{base}{pattern}"),
-            name: format!("{} {}{noun}", left.len(), if more { "more " } else { "" }),
-            members: left,
-        });
+    // What was asked for stays; the least of the others makes room.
+    while boxes.len() > LIMIT {
+        let Some(i) = boxes.iter().rposition(|u| !u.0) else {
+            break;
+        };
+        // Scores fall along `boxes`, and `rest` starts with the best of what was left.
+        rest.insert(0, boxes.remove(i).2);
+    }
+    rest.extend(
+        boxes
+            .split_off(boxes.len().min(LIMIT))
+            .into_iter()
+            .map(|u| u.2),
+    );
+    Cut {
+        boxes: boxes.into_iter().map(|u| u.2).collect(),
+        rest,
+    }
+}
+
+/// What a place holds: its boxes, and one more part for all that got none.
+#[cfg(test)]
+pub(crate) fn partition(at: &Place) -> Vec<Part> {
+    let cut = cut(at);
+    let mut out = cut.boxes;
+    if let Some((id, name, members)) = rest_group(at, &cut.rest) {
+        out.push(Part::Group { id, name, members });
     }
     out
+}
+
+/// The id and name of what got no box, and the children in it by name.
+pub(crate) fn rest_group(at: &Place, rest: &[Part]) -> Option<(String, String, Vec<Child>)> {
+    if rest.is_empty() {
+        return None;
+    }
+    let mut members: Vec<Child> = rest.iter().flat_map(|p| p.members().to_vec()).collect();
+    members.sort_by(|a, b| a.name.cmp(&b.name));
+    let dirs = members.iter().filter(|m| m.dir).count();
+    let noun = match (dirs, members.len() - dirs) {
+        (_, 0) => "folders",
+        (0, _) => "files",
+        _ => "folders and files",
+    };
+    let name = format!("{} more {noun}", members.len());
+    Some((format!("{}*", base(at)), name, members))
 }
 
 fn folder_base(folder: &str) -> String {
@@ -490,6 +603,7 @@ mod tests {
             dir,
             files: 0..1,
             weight,
+            sig: Signals::default(),
         }
     }
 
@@ -504,6 +618,8 @@ mod tests {
             words: 0,
             rest: false,
             level: Class::Code,
+            measured: false,
+            show: Vec::new(),
         }
     }
 
@@ -521,7 +637,16 @@ mod tests {
         let mut all: Vec<&str> = at.children.iter().map(|c| c.path.as_str()).collect();
         all.sort_unstable();
         assert_eq!(seen, all);
-        assert!(parts.len() <= LIMIT, "{} parts", parts.len());
+    }
+
+    /// The boxes are within the limit, and with the rest they hold every child once.
+    fn sound(at: &Place) -> Cut {
+        let c = cut(at);
+        assert!(c.boxes.len() <= LIMIT, "{} boxes", c.boxes.len());
+        let all: Vec<Part> = c.boxes.iter().chain(&c.rest).cloned().collect();
+        covers(at, &all);
+        covers(at, &partition(at));
+        c
     }
 
     #[test]
@@ -535,13 +660,14 @@ mod tests {
     #[test]
     fn a_small_folder_shows_everything() {
         let at = place((0..12).map(|i| child(&format!("p{i}"), true, i)).collect());
-        let p = partition(&at);
-        assert_eq!(p.len(), 12);
-        assert!(p.iter().all(|p| matches!(p, Part::One(_))));
+        let c = sound(&at);
+        assert_eq!(c.boxes.len(), 12);
+        assert!(c.rest.is_empty());
+        assert!(c.boxes.iter().all(|p| matches!(p, Part::One(_))));
     }
 
     #[test]
-    fn loose_files_become_one_group_beside_folders() {
+    fn what_gets_no_box_is_listed_by_importance() {
         let mut c: Vec<Child> = (0..6)
             .map(|i| child(&format!("dir{i}"), true, 5000 + i))
             .collect();
@@ -557,11 +683,109 @@ mod tests {
         );
         c.push(child("main.ts", false, 1));
         let at = place(c);
-        let p = partition(&at);
-        covers(&at, &p);
-        assert!(ids(&p).contains(&"src/main.ts"), "{:?}", ids(&p));
-        let g = p.iter().find(|p| p.id() == "src/*").unwrap();
-        assert!(matches!(g, Part::Group { name, .. } if name == "11 more files"));
+        let c = sound(&at);
+        // The folders, the heaviest files, and the file that carries the program though it is
+        // the smallest of all.
+        assert_eq!(c.boxes.len(), TARGET + 1);
+        assert!(
+            ids(&c.boxes).contains(&"src/main.ts"),
+            "{:?}",
+            ids(&c.boxes)
+        );
+        assert!(ids(&c.boxes).contains(&"src/november.ts"));
+        assert_eq!(
+            ids(&c.rest),
+            [
+                "src/hotel.ts",
+                "src/golf.ts",
+                "src/foxtrot.ts",
+                "src/echo.ts",
+                "src/delta.ts",
+                "src/bravo.ts",
+                "src/alpha.ts"
+            ]
+        );
+        let (id, name, members) = rest_group(&at, &c.rest).unwrap();
+        assert_eq!((id.as_str(), name.as_str()), ("src/*", "7 more files"));
+        assert!(members.is_sorted_by(|a, b| a.name <= b.name));
+    }
+
+    #[test]
+    fn a_file_where_a_program_starts_gets_a_box() {
+        let mut c: Vec<Child> = (0..20)
+            .map(|i| child(&format!("dir{i:02}"), true, 5000 + i))
+            .collect();
+        // `entry.ts` has three brothers: by name alone they would be one family.
+        for n in [
+            "entry.ts",
+            "entry.respawn.ts",
+            "entry.cache.ts",
+            "entry.fast.ts",
+        ] {
+            c.push(child(n, false, 100));
+        }
+        c.extend((0..12).map(|i| child(&format!("x{i}.ts"), false, 50)));
+        // The index knows where the program starts: the name of `main.ts` no longer decides.
+        c.push(child("main.ts", false, 1));
+        for f in c.iter_mut().filter(|f| f.name == "entry.ts") {
+            f.sig.starts = true;
+        }
+        let at = place(c);
+        let c = sound(&at);
+        let boxes = ids(&c.boxes);
+        assert_eq!(boxes.len(), TARGET + 1);
+        assert!(boxes.contains(&"src/entry.ts"), "{boxes:?}");
+        assert!(!boxes.contains(&"src/main.ts") && !boxes.contains(&"src/entry.*"));
+        assert!(ids(&c.rest).contains(&"src/entry.respawn.ts"));
+    }
+
+    #[test]
+    fn a_part_in_the_middle_of_the_folder_outranks_a_larger_one_at_its_edge() {
+        let mut c: Vec<Child> = (0..20)
+            .map(|i| child(&format!("dir{i:02}"), true, 1000 - i))
+            .collect();
+        // Smaller than every box, but half of the folder uses it and it uses half of it, and
+        // most of what runs from the entry points happens in it.
+        let mut hub = child("hub", true, 600);
+        hub.sig = Signals {
+            flows: 9,
+            mass: 4000,
+            users: 10,
+            uses: 10,
+            starts: false,
+        };
+        c.push(hub);
+        let at = place(c);
+        let c = sound(&at);
+        assert!(ids(&c.boxes).contains(&"src/hub"), "{:?}", ids(&c.boxes));
+        assert_eq!(c.boxes.len(), TARGET);
+        assert!(ids(&c.rest).contains(&"src/dir11"));
+        // Size still counts: a tenth of the size is not made up for.
+        let mut at = at;
+        for h in at.children.iter_mut().filter(|c| c.name == "hub") {
+            h.weight = 60;
+        }
+        assert!(!ids(&sound(&at).boxes).contains(&"src/hub"));
+    }
+
+    #[test]
+    fn a_part_asked_for_is_drawn() {
+        let mut at = place(
+            (0..30)
+                .map(|i| child(&format!("dir{i:02}"), true, 1000 - i))
+                .collect(),
+        );
+        assert!(!ids(&sound(&at).boxes).contains(&"src/dir29"));
+        at.show = vec!["src/dir29".into(), "src/dir20".into()];
+        let c = sound(&at);
+        assert_eq!(c.boxes.len(), TARGET + 2);
+        assert!(ids(&c.boxes).contains(&"src/dir29") && ids(&c.boxes).contains(&"src/dir20"));
+        // More than fit: the ones asked for stay, the least of the others go.
+        at.show = (10..24).map(|i| format!("src/dir{i}")).collect();
+        let c = sound(&at);
+        assert_eq!(c.boxes.len(), LIMIT);
+        assert!(at.show.iter().all(|p| ids(&c.boxes).contains(&p.as_str())));
+        assert_eq!(c.rest[0].id(), "src/dir02");
     }
 
     #[test]
@@ -571,14 +795,15 @@ mod tests {
                 .map(|i| child(&format!("plugin{i:03}"), true, 1000 - i))
                 .collect(),
         );
+        let c = sound(&at);
+        assert_eq!(c.boxes.len(), TARGET);
+        assert_eq!(c.boxes[0].id(), "src/plugin000");
+        assert_eq!(c.rest[0].id(), "src/plugin012");
         let p = partition(&at);
-        covers(&at, &p);
-        assert_eq!(p.len(), 11);
-        assert_eq!(p[0].id(), "src/plugin000");
-        assert_eq!(p[10].id(), "src/*");
-        // Inside the group: runs by name, and inside a run every folder.
+        assert_eq!(p[TARGET].id(), "src/*");
+        // Inside the rest: runs by name, and inside a run every folder.
         let inside = enter(at, "*").unwrap();
-        assert_eq!(inside.children.len(), 177);
+        assert_eq!(inside.children.len(), 175);
         let runs = partition(&inside);
         covers(&inside, &runs);
         assert!(runs.len() <= TARGET);
@@ -602,32 +827,32 @@ mod tests {
         c.push(child("auth.ts", false, 20));
         c.push(child("zed.ts", false, 10));
         let at = place(c);
-        let p = partition(&at);
-        covers(&at, &p);
-        let ids = ids(&p);
+        let c = sound(&at);
+        let ids = ids(&c.boxes);
         assert!(ids.contains(&"src/chat-*") && ids.contains(&"src/server-*"));
+        assert!(c.rest.is_empty());
         let server = enter(at, "server-*").unwrap();
         assert_eq!(server.children.len(), 21);
-        let inside = partition(&server);
-        covers(&server, &inside);
-        assert!(inside.iter().any(|p| p.id() == "src/server.ts"));
+        let inside = sound(&server);
+        assert!(inside.boxes.iter().any(|p| p.id() == "src/server.ts"));
     }
 
     #[test]
-    fn folders_and_files_left_over_are_two_groups() {
+    fn folders_and_files_left_over_are_one_list() {
         let mut c: Vec<Child> = (0..40)
             .map(|i| child(&format!("dir{i:02}"), true, 100 + i))
             .collect();
         c.extend(["ab", "cd", "ef", "gh", "ij", "kl"].map(|n| child(&format!("{n}.ts"), false, 1)));
         let at = place(c);
-        let p = partition(&at);
-        covers(&at, &p);
-        let ids = ids(&p);
-        assert!(
-            ids.contains(&"src/*") && ids.contains(&"src/*.*"),
-            "{ids:?}"
-        );
-        let files = enter(at, "*.*").unwrap();
-        assert!(files.children.iter().all(|c| !c.dir));
+        let c = sound(&at);
+        assert_eq!(c.boxes.len(), TARGET);
+        let (id, name, members) = rest_group(&at, &c.rest).unwrap();
+        assert_eq!(id, "src/*");
+        assert_eq!(name, "34 more folders and files");
+        assert_eq!(members.iter().filter(|m| !m.dir).count(), 6);
+        // The old id of the files alone still opens the list.
+        let all = enter(at.clone(), "*").unwrap();
+        assert_eq!(enter(at, "*.*").unwrap().children, all.children);
+        assert_eq!(all.children.len(), 34);
     }
 }

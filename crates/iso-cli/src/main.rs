@@ -72,6 +72,9 @@ enum Cmd {
     Scope {
         #[arg(default_value = "")]
         path: String,
+        /// Parts of the folder to draw as boxes though they would be in the list beside them.
+        #[arg(long)]
+        show: Vec<String>,
     },
     /// Where a reader can start.
     EntryPoints {
@@ -242,7 +245,7 @@ fn main() -> Result<()> {
                     print(&eng.impact(id, transitive)?, cli.pretty)
                 }
                 Cmd::Modules => print(&eng.module_map()?, cli.pretty),
-                Cmd::Scope { path } => print(&eng.scope(&path)?, cli.pretty),
+                Cmd::Scope { path, show } => print(&eng.scope_showing(&path, &show)?, cli.pretty),
                 Cmd::EntryPoints { path, limit } => {
                     print(&eng.entry_points(&path, limit)?, cli.pretty)
                 }

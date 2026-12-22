@@ -28,9 +28,12 @@ const MODULE_FILES: &[&str] = &[
     "main.tsx",
 ];
 
+/// A sentence, and the file it was read from.
+pub(crate) type Doc = (String, String);
+
 impl Engine {
     /// The sentence for a folder: its README, else its module's comment, else its manifest.
-    pub(super) fn folder_doc(&self, d: &Data, folder: &str) -> Option<String> {
+    pub(super) fn folder_doc(&self, d: &Data, folder: &str) -> Option<Doc> {
         if let Some(kept) = d.docs.lock().get(folder) {
             return kept.clone();
         }
@@ -39,7 +42,7 @@ impl Engine {
         doc
     }
 
-    fn find_folder_doc(&self, d: &Data, folder: &str) -> Option<String> {
+    fn find_folder_doc(&self, d: &Data, folder: &str) -> Option<Doc> {
         // The folder, and the ones a view of it skips or that hold its code by convention.
         let mut dirs = vec![folder.to_string()];
         let deepest = skip_chain(d, folder, Class::Code);
@@ -54,8 +57,9 @@ impl Engine {
         };
         for dir in &dirs {
             for name in ["README.md", "readme.md", "Readme.md", "README"] {
-                if let Some(s) = head(&join(dir, name)).and_then(|t| markdown_sentence(&t)) {
-                    return Some(s);
+                let path = join(dir, name);
+                if let Some(s) = head(&path).and_then(|t| markdown_sentence(&t)) {
+                    return Some((s, path));
                 }
             }
         }
@@ -74,37 +78,44 @@ impl Engine {
                     .head_of(&path)
                     .and_then(|t| comment_sentence(&t, d.langs[i]))
             {
-                return Some(s);
+                return Some((s, path));
             }
         }
-        for name in ["package.json", "Cargo.toml", "pyproject.toml"] {
-            if let Some(s) = head(&join(folder, name)).and_then(|t| manifest_sentence(name, &t)) {
-                return Some(s);
+        // A manifest describes its package. Where most of the folder's code is in packages of
+        // its own further down (`app/ui`, `app/src-tauri`), that is not the folder.
+        if !mostly_nested(d, folder) {
+            for name in ["package.json", "Cargo.toml", "pyproject.toml"] {
+                let path = join(folder, name);
+                if let Some(s) = head(&path).and_then(|t| manifest_sentence(name, &t)) {
+                    return Some((s, path));
+                }
             }
         }
         // Rules for agents often start by saying what the folder is.
         for name in ["AGENTS.md", "CLAUDE.md"] {
-            if let Some(s) = head(&join(folder, name)).and_then(|t| guide_sentence(&t)) {
-                return Some(s);
+            let path = join(folder, name);
+            if let Some(s) = head(&path).and_then(|t| guide_sentence(&t)) {
+                return Some((s, path));
             }
         }
         None
     }
 
     /// The sentence for one file: the comment at its top.
-    pub(super) fn file_doc(&self, d: &Data, file: usize) -> Option<String> {
+    pub(super) fn file_doc(&self, d: &Data, file: usize) -> Option<Doc> {
         let path = &*d.paths[file];
         if let Some(kept) = d.docs.lock().get(path) {
             return kept.clone();
         }
         let doc = self
             .head_of(path)
-            .and_then(|t| comment_sentence(&t, d.langs[file]));
+            .and_then(|t| comment_sentence(&t, d.langs[file]))
+            .map(|s| (s, path.to_string()));
         d.docs.lock().insert(path.to_string(), doc.clone());
         doc
     }
 
-    pub(super) fn place_doc(&self, d: &Data, asked: &str, at: &Place) -> Option<String> {
+    pub(super) fn place_doc(&self, d: &Data, asked: &str, at: &Place) -> Option<Doc> {
         if at.is_file {
             return self.file_doc(d, at.children[0].files.start);
         }
@@ -127,6 +138,32 @@ impl Engine {
             .ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+/// More than half of a folder's code is in packages further down.
+fn mostly_nested(d: &Data, folder: &str) -> bool {
+    let all = d.visible_lines(&d.folder(folder), Class::Code);
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut nested = 0;
+    let mut last: Option<&str> = None;
+    // Sorted: a package comes before the packages inside it.
+    for p in d
+        .packages
+        .folders
+        .iter()
+        .filter(|p| p.as_str() != folder && p.starts_with(&prefix))
+    {
+        if last.is_some_and(|l| p.strip_prefix(l).is_some_and(|r| r.starts_with('/'))) {
+            continue;
+        }
+        nested += d.visible_lines(&d.folder(p), Class::Code);
+        last = Some(p);
+    }
+    nested * 2 > all
 }
 
 /// First sentence of the first paragraph of prose in a Markdown text.

@@ -220,7 +220,12 @@ fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
             serde_json::to_value(engine(st)?.impact(id, t)?)?
         }
         "get_module_map" => serde_json::to_value(engine(st)?.module_map()?)?,
-        "get_scope" => serde_json::to_value(engine(st)?.scope(&s(args, "path")?)?)?,
+        "get_scope" => {
+            let show: Vec<String> = arg(args, "show")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            serde_json::to_value(engine(st)?.scope_showing(&s(args, "path")?, &show)?)?
+        }
         "get_scope_link" => serde_json::to_value(engine(st)?.scope_link(
             &s(args, "path")?,
             &s(args, "from")?,

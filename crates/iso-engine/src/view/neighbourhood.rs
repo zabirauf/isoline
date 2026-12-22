@@ -1,0 +1,1448 @@
+//! The neighbourhood of one file: what it says it is for, who uses it, what it depends on, and
+//! the calls between its own functions.
+//!
+//! Calls come from the story of each function, one level deep (`Engine::told_units` in
+//! `story.rs`), so a card and the story it opens can never disagree. Uses from other files come from the edge table,
+//! which the same resolver writes at index time, and from the names other files import.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::Result;
+use iso_core::ipc::*;
+use iso_core::{
+    Confidence, EdgeKind, FileFacts, FileId, ImportKind, ImportedName, Language, SymbolFact,
+    SymbolId, SymbolKind,
+};
+use iso_index::{FileRow, ImportRow};
+
+use crate::Engine;
+use crate::story::{is_test, is_test_path};
+
+/// Used symbols listed for one file, and exports with no use found.
+const MAX_SYMBOLS: usize = 40;
+const MAX_UNUSED: usize = 40;
+/// Folders listed for one used symbol: code, then tests.
+const MAX_CODE_FOLDERS: usize = 5;
+const MAX_TEST_FOLDERS: usize = 2;
+/// Uses listed for one folder. The rest are counted.
+const MAX_REFS: usize = 4;
+/// Folders the dependencies are gathered into.
+const MAX_DEP_FOLDERS: usize = 10;
+/// Characters of a file's comment that are shown.
+const PURPOSE_CHARS: usize = 420;
+
+// ---------- what the file is for ----------
+
+/// The first paragraph of the comment a file opens with. A comment that belongs to the first
+/// declaration, a licence header and tool directives are not the file's purpose.
+pub(super) fn purpose(lang: Language, source: &str) -> Option<FilePurpose> {
+    use Language::*;
+    let lines: Vec<&str> = source.lines().take(400).collect();
+    let mut at = 0;
+    for _ in 0..4 {
+        while at < lines.len() && (lines[at].trim().is_empty() || skipped_line(lines[at], at)) {
+            at += 1;
+        }
+        let block = match lang {
+            Rust => rust_doc(&lines, at).or_else(|| c_comment(&lines, at)),
+            Python => docstring(&lines, at).or_else(|| hash_comment(&lines, at)),
+            Shell | Yaml | Toml | Ruby => hash_comment(&lines, at),
+            TypeScript | Tsx | JavaScript | Jsx | Go | Java | CSharp | C | Cpp | Kotlin | Swift
+            | Php | Css | Scss => c_comment(&lines, at),
+            _ => None,
+        }?;
+        at = block.end;
+        let text = first_paragraph(&block.text);
+        let next = lines.get(block.end).map_or("", |l| l.trim_start());
+        // Go and Java document a package in the comment above `package`.
+        let package = matches!(lang, Go | Java | Kotlin) && next.starts_with("package ");
+        let block = Block {
+            doc: block.doc || package,
+            ..block
+        };
+        let own = block.doc || is_file_comment(lang, &lines, block.end);
+        if text.is_empty() || is_boilerplate(&text) || !own {
+            if !own {
+                return None;
+            }
+            continue;
+        }
+        return Some(FilePurpose {
+            text,
+            doc: block.doc,
+            start: block.start as u32 + 1,
+            end: block.end as u32,
+        });
+    }
+    None
+}
+
+struct Block {
+    /// Comment text, markers removed, one entry per line.
+    text: Vec<String>,
+    doc: bool,
+    /// First line (0-based) and the line after the last.
+    start: usize,
+    end: usize,
+}
+
+/// Lines before the first comment that say nothing about the file.
+fn skipped_line(line: &str, at: usize) -> bool {
+    let l = line.trim();
+    (at == 0 && l.starts_with("#!"))
+        || l.starts_with("#![")
+        || l.starts_with("# -*-")
+        || l.starts_with("# coding")
+        || matches!(
+            l.trim_end_matches(';'),
+            "\"use strict\"" | "'use strict'" | "\"use client\"" | "'use client'"
+        )
+}
+
+fn is_directive(text: &str) -> bool {
+    let t = text.trim_start_matches(['/', '*', '#', '!', ' ']);
+    [
+        "eslint",
+        "@ts-",
+        "prettier-",
+        "biome-",
+        "istanbul",
+        "c8 ",
+        "v8 ",
+        "tslint:",
+        "noinspection",
+        "type: ignore",
+        "pylint:",
+        "noqa",
+        "mypy:",
+        "ruff:",
+        "go:build",
+        "+build",
+        "<reference",
+        "swift-tools-version",
+        "@vitest-environment",
+        "@jest-environment",
+        "@jsx",
+        "@flow",
+        "@generated",
+        "oxlint",
+        "deno-lint",
+        "cspell:",
+        "shellcheck ",
+        "clippy:",
+        "rustfmt:",
+        "fmt:",
+        "nolint",
+        "syntax=",
+        "yaml-language-server",
+        "vim:",
+    ]
+    .iter()
+    .any(|d| t.starts_with(d))
+}
+
+fn is_boilerplate(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "copyright",
+        "licens",
+        "spdx-",
+        "all rights reserved",
+        "permission is hereby granted",
+        "do not edit",
+        "auto-generated",
+        "autogenerated",
+        "generated by",
+        "this file is generated",
+        "this file was generated",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
+/// `//!` lines, or one `/*! … */`.
+fn rust_doc(lines: &[&str], at: usize) -> Option<Block> {
+    let first = lines.get(at)?.trim_start();
+    if first.starts_with("/*!") {
+        return c_comment(lines, at).map(|b| Block { doc: true, ..b });
+    }
+    let mut text = Vec::new();
+    let mut end = at;
+    while let Some(l) = lines.get(end).map(|l| l.trim_start())
+        && let Some(rest) = l.strip_prefix("//!")
+    {
+        text.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        end += 1;
+    }
+    (end > at).then_some(Block {
+        text,
+        doc: true,
+        start: at,
+        end,
+    })
+}
+
+/// A module docstring: the string a Python file starts with.
+fn docstring(lines: &[&str], at: usize) -> Option<Block> {
+    let first = lines.get(at)?.trim_start();
+    let body = first.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B']);
+    let quote = ["\"\"\"", "'''"]
+        .into_iter()
+        .find(|q| body.starts_with(q))?;
+    let mut text = Vec::new();
+    let mut rest = &body[3..];
+    let mut end = at;
+    loop {
+        if let Some(i) = rest.find(quote) {
+            text.push(rest[..i].trim().to_string());
+            end += 1;
+            break;
+        }
+        text.push(rest.trim().to_string());
+        end += 1;
+        rest = lines.get(end)?;
+    }
+    Some(Block {
+        text,
+        doc: true,
+        start: at,
+        end,
+    })
+}
+
+/// A run of `#` lines.
+fn hash_comment(lines: &[&str], at: usize) -> Option<Block> {
+    let mut text = Vec::new();
+    let mut end = at;
+    while let Some(l) = lines.get(end).map(|l| l.trim_start())
+        && let Some(rest) = l.strip_prefix('#')
+        && !l.starts_with("#!")
+    {
+        if !is_directive(rest) {
+            text.push(rest.trim_start_matches('#').trim().to_string());
+        }
+        end += 1;
+    }
+    (end > at).then_some(Block {
+        text,
+        doc: false,
+        start: at,
+        end,
+    })
+}
+
+/// A run of `//` lines, or one `/* … */`.
+fn c_comment(lines: &[&str], at: usize) -> Option<Block> {
+    let first = lines.get(at)?.trim_start();
+    let mut text = Vec::new();
+    let mut end = at;
+    if let Some(mut rest) = first.strip_prefix("/*") {
+        loop {
+            let (body, done) = match rest.find("*/") {
+                Some(i) => (&rest[..i], true),
+                None => (rest, false),
+            };
+            let body = body.trim();
+            let body = body.trim_start_matches(['*', '!']);
+            text.push(
+                body.strip_prefix(' ')
+                    .unwrap_or(body)
+                    .trim_end()
+                    .to_string(),
+            );
+            end += 1;
+            if done {
+                break;
+            }
+            rest = lines.get(end)?;
+        }
+        // The opening line of `/**` is empty: it does not end the first paragraph.
+        while text.first().is_some_and(|t| t.trim().is_empty()) {
+            text.remove(0);
+        }
+        let tagged = text.iter().any(|t| {
+            ["@file", "@module", "@packageDocumentation"]
+                .iter()
+                .any(|k| t.contains(k))
+        });
+        for t in text.iter_mut() {
+            for tag in ["@fileoverview", "@file", "@packageDocumentation", "@module"] {
+                if let Some(r) = t.trim_start().strip_prefix(tag) {
+                    *t = r.trim_start().to_string();
+                }
+            }
+        }
+        return Some(Block {
+            text,
+            doc: tagged,
+            start: at,
+            end,
+        });
+    }
+    while let Some(l) = lines.get(end).map(|l| l.trim_start())
+        && let Some(rest) = l.strip_prefix("//")
+    {
+        if !is_directive(rest) {
+            let rest = rest.trim_start_matches(['/', '!']);
+            text.push(
+                rest.strip_prefix(' ')
+                    .unwrap_or(rest)
+                    .trim_end()
+                    .to_string(),
+            );
+        }
+        end += 1;
+    }
+    (end > at).then_some(Block {
+        text,
+        doc: false,
+        start: at,
+        end,
+    })
+}
+
+/// The comment is about the file, not about the declaration under it: a blank line follows, or
+/// an import, or nothing.
+fn is_file_comment(lang: Language, lines: &[&str], end: usize) -> bool {
+    let Some(next) = lines.get(end).map(|l| l.trim()) else {
+        return true;
+    };
+    if next.is_empty() {
+        return true;
+    }
+    if matches!(
+        lang,
+        Language::Shell | Language::Yaml | Language::Toml | Language::Css | Language::Scss
+    ) {
+        return true;
+    }
+    [
+        "import ",
+        "import{",
+        "import\t",
+        "from ",
+        "package ",
+        "use ",
+        "pub use ",
+        "mod ",
+        "pub mod ",
+        "using ",
+        "#include",
+        "export * ",
+        "export {",
+        "require(",
+        "const {",
+        "\"use ",
+        "'use ",
+        "#![",
+        "extern crate",
+        "namespace ",
+        "@file:",
+    ]
+    .iter()
+    .any(|k| next.starts_with(k))
+}
+
+fn first_paragraph(text: &[String]) -> String {
+    let mut out = String::new();
+    for l in text.iter().skip_while(|l| l.trim().is_empty()) {
+        let l = l.trim();
+        if l.is_empty() || (l.starts_with('@') && !out.is_empty()) {
+            break;
+        }
+        // A heading or a rule under a title carries no sentence of its own.
+        let l = l.trim_start_matches('#').trim();
+        if l.chars().all(|c| matches!(c, '=' | '-' | '*' | '~')) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(l);
+    }
+    if out.chars().count() > PURPOSE_CHARS {
+        let cut: String = out.chars().take(PURPOSE_CHARS).collect();
+        let end = cut.rfind(". ").map_or(cut.len(), |i| i + 1);
+        out = if end > PURPOSE_CHARS / 2 {
+            cut[..end].to_string()
+        } else {
+            format!("{}…", cut.trim_end())
+        };
+    }
+    out
+}
+
+// ---------- folders ----------
+
+/// The folder of a path: `a/b` for `a/b/c.rs`, empty at the root.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |x| x.0)
+}
+
+/// Gathers paths into at most `max` folders, each as deep as that allows: the largest folder
+/// is opened into its parts while they fit. When the first level alone has more parts than
+/// `max`, all of them are returned and the caller counts what it leaves out. Largest first.
+pub(super) fn folders(paths: &[&str], max: usize) -> Vec<(String, Vec<usize>)> {
+    struct G {
+        folder: String,
+        items: Vec<usize>,
+        /// Cannot be opened further, or would not fit.
+        closed: bool,
+    }
+    /// The parts of a folder: its subfolders, and itself for the files directly in it.
+    fn parts(folder: &str, items: &[usize], paths: &[&str]) -> BTreeMap<String, Vec<usize>> {
+        let mut m: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for &i in items {
+            let dir = folder_of(paths[i]);
+            let rest = if folder.is_empty() {
+                dir
+            } else {
+                dir.strip_prefix(folder)
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+            };
+            let key = match rest.split('/').next() {
+                Some(c) if !c.is_empty() && !folder.is_empty() => format!("{folder}/{c}"),
+                Some(c) if !c.is_empty() => c.to_string(),
+                _ => folder.to_string(),
+            };
+            m.entry(key).or_default().push(i);
+        }
+        m
+    }
+    /// A folder with a single part is that part.
+    fn settle(mut g: G, paths: &[&str]) -> G {
+        loop {
+            let p = parts(&g.folder, &g.items, paths);
+            if p.len() != 1 {
+                return g;
+            }
+            let (k, _) = p.into_iter().next().expect("one part");
+            if k == g.folder {
+                g.closed = true;
+                return g;
+            }
+            g.folder = k;
+        }
+    }
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let root = settle(
+        G {
+            folder: String::new(),
+            items: (0..paths.len()).collect(),
+            closed: false,
+        },
+        paths,
+    );
+    let mut groups = vec![root];
+    let mut first = true;
+    while let Some(at) = (0..groups.len())
+        .filter(|&i| !groups[i].closed)
+        .max_by_key(|&i| (groups[i].items.len(), std::cmp::Reverse(i)))
+    {
+        let p = parts(&groups[at].folder, &groups[at].items, paths);
+        if !first && groups.len() - 1 + p.len() > max {
+            groups[at].closed = true;
+            continue;
+        }
+        first = false;
+        let own = groups[at].folder.clone();
+        groups.remove(at);
+        for (folder, items) in p {
+            let closed = folder == own;
+            let g = G {
+                folder,
+                items,
+                closed,
+            };
+            groups.push(if closed { g } else { settle(g, paths) });
+        }
+        if groups.len() > max {
+            break;
+        }
+    }
+    groups.sort_by(|a, b| {
+        b.items
+            .len()
+            .cmp(&a.items.len())
+            .then_with(|| a.folder.cmp(&b.folder))
+    });
+    groups.into_iter().map(|g| (g.folder, g.items)).collect()
+}
+
+// ---------- calls, from stories ----------
+
+/// One call a story shows.
+pub(super) struct StoryCall {
+    pub line: u32,
+    pub confidence: Confidence,
+    /// Path and name of the function reached, when it is in the repo.
+    pub target: Option<(String, String)>,
+}
+
+/// The calls of one flow unit, as its story has them one level deep.
+pub(super) struct UnitCalls {
+    pub unit: String,
+    pub owner: String,
+    pub calls: Vec<StoryCall>,
+    pub external: u32,
+    pub unknown: u32,
+    pub hidden: u32,
+    pub truncated: bool,
+}
+
+impl Engine {
+    /// The story of every flow unit of a file, one call deep (`Engine::told_units`).
+    pub(super) fn unit_calls(&self, row: &FileRow) -> Vec<UnitCalls> {
+        let told = self.told_units(row.id);
+        let files: HashSet<FileId> = told
+            .iter()
+            .flat_map(|u| {
+                u.calls
+                    .iter()
+                    .filter_map(|c| c.target.as_ref().map(|t| t.0))
+            })
+            .filter(|f| *f != row.id)
+            .collect();
+        let mut paths = self
+            .index
+            .read(|c| iso_index::file_paths(c, files))
+            .unwrap_or_default();
+        paths.insert(row.id, row.path.clone());
+        told.into_iter()
+            .map(|u| UnitCalls {
+                unit: u.unit,
+                owner: u.owner,
+                calls: u
+                    .calls
+                    .into_iter()
+                    .map(|c| StoryCall {
+                        line: c.line,
+                        confidence: c.confidence,
+                        target: c
+                            .target
+                            .and_then(|(f, name)| Some((paths.get(&f)?.clone(), name))),
+                    })
+                    .collect(),
+                external: u.external,
+                unknown: u.unknown,
+                hidden: u.hidden,
+                truncated: u.truncated,
+            })
+            .collect()
+    }
+}
+
+/// The calls between the cards of a file, and what each card's own story counts.
+pub(super) struct InFile {
+    pub links: Vec<FnLink>,
+    /// By card: `None` when the card has no story.
+    pub counts: Vec<Option<CallCounts>>,
+    /// Calls into other files: path to the functions called, the first line, and how many.
+    pub outside: BTreeMap<String, (Vec<String>, u32, u32)>,
+}
+
+/// The card a name in this file belongs to: itself, the function around it, or the constructor
+/// a class runs.
+fn card_for(name: &str, cards: &HashMap<&str, usize>) -> Option<usize> {
+    for q in crate::calls::scopes(Some(name)) {
+        if let Some(i) = cards.get(q) {
+            return Some(*i);
+        }
+    }
+    ["constructor", "__init__"]
+        .iter()
+        .find_map(|c| cards.get(format!("{name}.{c}").as_str()).copied())
+}
+
+pub(super) fn in_file(path: &str, cards: &[&SymbolFact], units: &[UnitCalls]) -> InFile {
+    let ix: HashMap<&str, usize> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.qualified_name.as_str(), i))
+        .collect();
+    let mut links: Vec<FnLink> = Vec::new();
+    let mut at: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut counts: Vec<Option<CallCounts>> = vec![None; cards.len()];
+    let mut outside: BTreeMap<String, (Vec<String>, u32, u32)> = BTreeMap::new();
+    // A card's own unit first, so a call it makes itself is not put down to a unit inside it.
+    let is_own = |u: &UnitCalls| ix.contains_key(u.unit.as_str());
+    let ordered = units
+        .iter()
+        .filter(|u| is_own(u))
+        .chain(units.iter().filter(|u| !is_own(u)));
+    for u in ordered {
+        let Some(from) = card_for(&u.unit, &ix).or_else(|| card_for(&u.owner, &ix)) else {
+            continue;
+        };
+        let own = cards[from].qualified_name == u.unit;
+        let mut here: HashSet<usize> = HashSet::new();
+        let mut elsewhere: HashSet<(&str, &str)> = HashSet::new();
+        for c in &u.calls {
+            let Some((p, name)) = &c.target else { continue };
+            if p != path {
+                elsewhere.insert((p, name));
+                let e = outside.entry(p.clone()).or_insert((Vec::new(), c.line, 0));
+                if !e.0.contains(name) {
+                    e.0.push(name.clone());
+                }
+                e.1 = e.1.min(c.line);
+                e.2 += 1;
+                continue;
+            }
+            let Some(to) = card_for(name, &ix).filter(|&to| to != from) else {
+                continue;
+            };
+            here.insert(to);
+            match at.get(&(from, to)) {
+                Some(&k) => {
+                    links[k].count += 1;
+                    links[k].line = links[k].line.min(c.line);
+                }
+                None => {
+                    at.insert((from, to), links.len());
+                    links.push(FnLink {
+                        from: cards[from].qualified_name.clone(),
+                        to: cards[to].qualified_name.clone(),
+                        line: c.line,
+                        count: 1,
+                        confidence: c.confidence,
+                        via: (!own).then(|| u.unit.clone()),
+                    });
+                }
+            }
+        }
+        if own {
+            counts[from] = Some(CallCounts {
+                here: here.len() as u32,
+                elsewhere: elsewhere.len() as u32,
+                external: u.external,
+                unknown: u.unknown,
+                hidden: u.hidden,
+                truncated: u.truncated,
+            });
+        }
+    }
+    links.sort_by(|a, b| {
+        let pos = |n: &str| ix.get(n).copied().unwrap_or(usize::MAX);
+        (pos(&a.from), a.line).cmp(&(pos(&b.from), b.line))
+    });
+    InFile {
+        links,
+        counts,
+        outside,
+    }
+}
+
+// ---------- who uses the file ----------
+
+#[derive(Clone)]
+struct Use {
+    line: u32,
+    /// The calling function, for a call. Its name is read only for the uses that are listed.
+    from: Option<i64>,
+    by: Option<String>,
+    kind: UseKind,
+    test: bool,
+}
+
+/// The better proof of a use: code before tests, then a call before a type before an import.
+fn better(a: &Use, b: &Use) -> bool {
+    let rank = |u: &Use| {
+        (
+            u.test,
+            match u.kind {
+                UseKind::Call => 0,
+                UseKind::Type => 1,
+                UseKind::Import => 2,
+            },
+            u.line,
+        )
+    };
+    rank(a) < rank(b)
+}
+
+#[derive(Default)]
+struct Users {
+    /// One use per file.
+    files: HashMap<FileId, Use>,
+    callers: HashSet<i64>,
+}
+
+impl Users {
+    fn add(&mut self, file: FileId, u: Use) {
+        match self.files.get_mut(&file) {
+            Some(old) => {
+                if better(&u, old) {
+                    *old = u;
+                }
+            }
+            None => {
+                self.files.insert(file, u);
+            }
+        }
+    }
+}
+
+/// Who uses a file, and how many functions of other files call each of its symbols.
+pub(super) struct Uses {
+    pub view: FileUses,
+    pub callers: HashMap<SymbolId, u32>,
+}
+
+impl Engine {
+    pub(super) fn file_uses(&self, row: &FileRow, facts: &FileFacts) -> Result<Uses> {
+        let own = row.id.as_i64();
+        // Only Rust keeps tests inside files of code, so only there is a caller's name needed
+        // to tell a test. Elsewhere names are read later, for the few uses that are listed: a
+        // type used by thousands of files stays fast.
+        let named = row.lang == Language::Rust;
+        let (edges, imports) = self.index.read(|c| {
+            let mut st = c.prepare_cached(if named {
+                "SELECT e.to_symbol, e.from_file, e.from_symbol, e.kind, e.line, s.qualified_name
+                 FROM edges e JOIN symbols s ON s.id = e.from_symbol
+                 WHERE e.to_symbol IN (SELECT id FROM symbols WHERE file_id = ?1)
+                   AND e.from_file != ?1"
+            } else {
+                "SELECT e.to_symbol, e.from_file, e.from_symbol, e.kind, e.line, NULL
+                 FROM edges e
+                 WHERE e.to_symbol IN (SELECT id FROM symbols WHERE file_id = ?1)
+                   AND e.from_file != ?1"
+            })?;
+            let edges = st
+                .query_map([own], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        FileId::from_i64(r.get(1)?),
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, u32>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })?
+                .collect::<iso_index::rusqlite::Result<Vec<_>>>()?;
+            let mut st = c.prepare_cached(
+                "SELECT file_id, names_json, line, type_only, kind FROM imports
+                 WHERE resolved_file_id = ?1 AND file_id != ?1",
+            )?;
+            let imports = st
+                .query_map([own], |r| {
+                    Ok((
+                        FileId::from_i64(r.get(0)?),
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<iso_index::rusqlite::Result<Vec<_>>>()?;
+            Ok((edges, imports))
+        })?;
+        let files: HashSet<FileId> = edges
+            .iter()
+            .map(|e| e.1)
+            .chain(imports.iter().map(|i| i.0))
+            .collect();
+        let paths = self.index.read(|c| iso_index::file_paths(c, files))?;
+
+        // Symbols by id, and the top-level ones by the name an import asks for.
+        let by_id: HashMap<i64, usize> = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    SymbolId::new(&row.path, &s.qualified_name, s.kind).as_i64(),
+                    i,
+                )
+            })
+            .collect();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        for (i, s) in facts.symbols.iter().enumerate() {
+            if s.parent.is_none() {
+                let e = by_name.entry(s.name.as_str()).or_insert(i);
+                // A value and a type can share a name: the exported one is what is imported.
+                if s.exported && !facts.symbols[*e].exported {
+                    *e = i;
+                }
+            }
+        }
+        let mut users: HashMap<usize, Users> = HashMap::new();
+        // Names this file only passes on (a barrel), and imports of the file itself.
+        let mut passed: BTreeMap<String, Users> = BTreeMap::new();
+        let mut whole = Users::default();
+        for (to, file, from, kind, line, by) in edges {
+            let (Some(&sym), Some(path)) = (by_id.get(&to), paths.get(&file)) else {
+                continue;
+            };
+            let call = EdgeKind::parse(&kind) == EdgeKind::Call;
+            let u = users.entry(sym).or_default();
+            if call {
+                u.callers.insert(from);
+            }
+            u.add(
+                file,
+                Use {
+                    line,
+                    test: match &by {
+                        Some(by) => is_test(path, by),
+                        None => is_test_path(path),
+                    },
+                    from: call.then_some(from),
+                    by: by.filter(|_| call),
+                    kind: if call { UseKind::Call } else { UseKind::Type },
+                },
+            );
+        }
+        for (file, names, line, type_only, kind) in imports {
+            let Some(path) = paths.get(&file) else {
+                continue;
+            };
+            let names: Vec<ImportedName> = serde_json::from_str(&names).unwrap_or_default();
+            let test = is_test_path(path);
+            let of = |ty: bool| Use {
+                line,
+                from: None,
+                by: None,
+                kind: if ty { UseKind::Type } else { UseKind::Import },
+                test,
+            };
+            if names.is_empty() || iso_index::import_kind_parse(&kind) == ImportKind::Mod {
+                whole.add(file, of(false));
+                continue;
+            }
+            for n in &names {
+                let ty = type_only || n.type_only;
+                let name = match n.name.as_str() {
+                    "*" => {
+                        whole.add(file, of(false));
+                        continue;
+                    }
+                    // A default import is matched by the name it is given.
+                    "default" => n.local(),
+                    name => name,
+                };
+                match by_name.get(name) {
+                    Some(&sym) => users.entry(sym).or_default().add(file, of(ty)),
+                    None if n.name == "default" => passed
+                        .entry("default".into())
+                        .or_default()
+                        .add(file, of(ty)),
+                    None => passed
+                        .entry(name.to_string())
+                        .or_default()
+                        .add(file, of(ty)),
+                }
+            }
+        }
+
+        let callers: HashMap<SymbolId, u32> = users
+            .iter()
+            .map(|(&i, u)| {
+                let s = &facts.symbols[i];
+                (
+                    SymbolId::new(&row.path, &s.qualified_name, s.kind),
+                    u.callers.len() as u32,
+                )
+            })
+            .collect();
+        let mut all_code: HashSet<FileId> = HashSet::new();
+        let mut all_tests: HashSet<FileId> = HashSet::new();
+        let mut count = |u: &Users| {
+            for (f, x) in &u.files {
+                if x.test {
+                    all_tests.insert(*f);
+                } else {
+                    all_code.insert(*f);
+                }
+            }
+        };
+        users.values().for_each(&mut count);
+        passed.values().for_each(&mut count);
+        count(&whole);
+        // A file that is real code for one symbol is not a test file of the page.
+        let test_files = all_tests.difference(&all_code).count() as u32;
+
+        let mut symbols: Vec<Listed> = users
+            .iter()
+            .map(|(&i, u)| {
+                let s = &facts.symbols[i];
+                symbol_use(
+                    &s.qualified_name,
+                    Some(s.kind),
+                    s.start_line,
+                    s.exported,
+                    u,
+                    &paths,
+                )
+            })
+            .chain(
+                passed
+                    .iter()
+                    .map(|(name, u)| symbol_use(name, None, 0, true, u, &paths)),
+            )
+            .collect();
+        symbols.sort_by(|(a, _), (b, _)| {
+            (b.files, b.test_files, b.callers)
+                .cmp(&(a.files, a.test_files, a.callers))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let more = symbols.len().saturating_sub(MAX_SYMBOLS) as u32;
+        symbols.truncate(MAX_SYMBOLS);
+        let mut whole =
+            (!whole.files.is_empty()).then(|| symbol_use("", None, 0, false, &whole, &paths));
+        self.name_callers(symbols.iter_mut().chain(whole.iter_mut()));
+        // Exports nothing was found to use: public surface, or dead code.
+        let unused = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                s.exported
+                    && !users.contains_key(i)
+                    && (s.parent.is_none() || s.kind == SymbolKind::Method)
+                    && !matches!(
+                        s.kind,
+                        SymbolKind::Impl | SymbolKind::Module | SymbolKind::Field
+                    )
+            })
+            .take(MAX_UNUSED)
+            .map(|(_, s)| {
+                let none = SymbolUse {
+                    name: s.qualified_name.clone(),
+                    kind: Some(s.kind),
+                    line: s.start_line,
+                    exported: true,
+                    files: 0,
+                    test_files: 0,
+                    callers: 0,
+                    groups: Vec::new(),
+                    more_groups: 0,
+                    more_files: 0,
+                };
+                (none, Vec::new())
+            });
+        symbols.extend(unused);
+        Ok(Uses {
+            view: FileUses {
+                files: all_code.len() as u32,
+                test_files,
+                symbols: symbols.into_iter().map(|s| s.0).collect(),
+                more,
+                whole: whole.map(|w| w.0),
+            },
+            callers,
+        })
+    }
+}
+
+/// A used symbol, and the calling function of each listed use whose name is not read yet:
+/// group, use, symbol id.
+type Listed = (SymbolUse, Vec<(usize, usize, i64)>);
+
+impl Engine {
+    /// Fills in the calling function of the listed uses.
+    fn name_callers<'a>(&self, listed: impl Iterator<Item = &'a mut Listed>) {
+        let _ = self.index.read(|c| {
+            let mut st = c.prepare_cached("SELECT qualified_name FROM symbols WHERE id = ?1")?;
+            for (s, missing) in listed {
+                for (g, r, id) in missing.drain(..) {
+                    s.groups[g].refs[r].by = st.query_row([id], |row| row.get(0)).ok();
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn symbol_use(
+    name: &str,
+    kind: Option<SymbolKind>,
+    line: u32,
+    exported: bool,
+    u: &Users,
+    paths: &HashMap<FileId, String>,
+) -> Listed {
+    let mut code: Vec<(&str, &Use)> = Vec::new();
+    let mut tests: Vec<(&str, &Use)> = Vec::new();
+    for (f, x) in &u.files {
+        let Some(p) = paths.get(f) else { continue };
+        if x.test {
+            tests.push((p, x));
+        } else {
+            code.push((p, x));
+        }
+    }
+    let mut groups: Vec<UseGroup> = Vec::new();
+    let mut missing = Vec::new();
+    let (mut more_groups, mut more_files) = (0, 0);
+    for (list, test, max) in [
+        (&code, false, MAX_CODE_FOLDERS),
+        (&tests, true, MAX_TEST_FOLDERS),
+    ] {
+        let ps: Vec<&str> = list.iter().map(|x| x.0).collect();
+        for (k, (folder, items)) in folders(&ps, max).into_iter().enumerate() {
+            if k >= max {
+                more_groups += 1;
+                more_files += items.len() as u32;
+                continue;
+            }
+            let mut refs: Vec<(&str, &Use)> = items.iter().map(|&i| list[i]).collect();
+            refs.sort_by(|a, b| {
+                better(b.1, a.1)
+                    .cmp(&better(a.1, b.1))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            refs.truncate(MAX_REFS);
+            for (r, (_, x)) in refs.iter().enumerate() {
+                if let (None, Some(from)) = (&x.by, x.from) {
+                    missing.push((groups.len(), r, from));
+                }
+            }
+            groups.push(UseGroup {
+                folder,
+                test,
+                files: items.len() as u32,
+                refs: refs
+                    .into_iter()
+                    .map(|(p, x)| UseRef {
+                        path: p.to_string(),
+                        line: x.line,
+                        by: x.by.clone(),
+                        kind: x.kind,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    let s = SymbolUse {
+        name: name.to_string(),
+        kind,
+        line,
+        exported,
+        files: code.len() as u32,
+        test_files: tests.len() as u32,
+        callers: u.callers.len() as u32,
+        groups,
+        more_groups,
+        more_files,
+    };
+    (s, missing)
+}
+
+// ---------- what the file depends on ----------
+
+pub(super) fn depends_on(
+    row: &FileRow,
+    imports: &[ImportRow],
+    paths: &HashMap<FileId, String>,
+    outside: &BTreeMap<String, (Vec<String>, u32, u32)>,
+) -> Vec<DepGroup> {
+    let add_name = |it: &mut DepItem, n: String| {
+        if !n.is_empty() && !it.names.contains(&n) {
+            it.names.push(n);
+        }
+    };
+    let item = |name: &str, path: Option<&str>, line: u32| DepItem {
+        name: name.to_string(),
+        path: path.map(str::to_string),
+        names: Vec::new(),
+        type_only: true,
+        line,
+        calls: 0,
+        by_call: false,
+    };
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut repo: BTreeMap<String, DepItem> = BTreeMap::new();
+    let mut packages: BTreeMap<String, DepItem> = BTreeMap::new();
+    let mut unresolved: BTreeMap<String, DepItem> = BTreeMap::new();
+    for i in imports {
+        let target = i.resolved.and_then(|f| paths.get(&f));
+        let it = match (target, &i.external) {
+            (Some(p), _) if *p == row.path => continue,
+            (Some(p), _) => repo
+                .entry(p.clone())
+                .or_insert_with(|| item(&base(p), Some(p), i.line)),
+            (None, Some(_)) => {
+                // Where a package is more than the first part of its path, the path is kept.
+                let p = match row.lang {
+                    Language::Go | Language::Java | Language::CSharp => i.specifier.clone(),
+                    lang => crate::noise::package(lang, &i.specifier),
+                };
+                packages
+                    .entry(p.clone())
+                    .or_insert_with(|| item(&p, None, i.line))
+            }
+            (None, None) if i.kind == ImportKind::Mod => continue,
+            (None, None) => unresolved
+                .entry(i.specifier.clone())
+                .or_insert_with(|| item(&i.specifier, None, i.line)),
+        };
+        it.line = it.line.min(i.line);
+        if i.names.is_empty() || !i.names.iter().all(|n| n.type_only || i.type_only) {
+            it.type_only = false;
+        }
+        for n in &i.names {
+            let name = match n.name.as_str() {
+                "default" => n.local(),
+                name => name,
+            };
+            // `import os` takes the package itself: its name again says nothing.
+            if name != it.name {
+                add_name(it, name.to_string());
+            }
+        }
+    }
+    for (p, (names, line, calls)) in outside {
+        let it = repo.entry(p.clone()).or_insert_with(|| DepItem {
+            by_call: true,
+            ..item(&base(p), Some(p), *line)
+        });
+        it.calls = *calls;
+        it.type_only = false;
+        for n in names {
+            // `Engine.fresh_row` is the same thing as an imported `Engine`'s method.
+            add_name(it, n.clone());
+        }
+    }
+    let mut out = Vec::new();
+    // The file's own folder first, then the folders it reaches most.
+    let here = folder_of(&row.path);
+    let (near, far): (Vec<_>, Vec<_>) = repo
+        .into_values()
+        .partition(|it| it.path.as_deref().is_some_and(|p| folder_of(p) == here));
+    if !near.is_empty() {
+        out.push(DepGroup {
+            folder: here.to_string(),
+            kind: DepKind::Repo,
+            items: near,
+        });
+    }
+    let far_paths: Vec<&str> = far.iter().filter_map(|it| it.path.as_deref()).collect();
+    let grouped = folders(&far_paths, MAX_DEP_FOLDERS);
+    let mut rest: Vec<DepItem> = Vec::new();
+    let mut far: Vec<Option<DepItem>> = far.iter().cloned().map(Some).collect();
+    for (k, (folder, items)) in grouped.into_iter().enumerate() {
+        let items: Vec<DepItem> = items.into_iter().filter_map(|i| far[i].take()).collect();
+        if k >= MAX_DEP_FOLDERS {
+            rest.extend(items);
+        } else {
+            out.push(DepGroup {
+                folder,
+                kind: DepKind::Repo,
+                items,
+            });
+        }
+    }
+    if !rest.is_empty() {
+        // More first-level folders than fit: the small ones share the folder above them.
+        let ps: Vec<&str> = rest.iter().filter_map(|it| it.path.as_deref()).collect();
+        let folder = folders(&ps, 1).into_iter().next().map(|g| g.0);
+        rest.sort_by(|a, b| a.path.cmp(&b.path));
+        out.push(DepGroup {
+            folder: folder.unwrap_or_default(),
+            kind: DepKind::Repo,
+            items: rest,
+        });
+    }
+    if !packages.is_empty() {
+        out.push(DepGroup {
+            folder: String::new(),
+            kind: DepKind::Package,
+            items: packages.into_values().collect(),
+        });
+    }
+    if !unresolved.is_empty() {
+        out.push(DepGroup {
+            folder: String::new(),
+            kind: DepKind::Unresolved,
+            items: unresolved.into_values().collect(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Arc<Engine>) {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (p, text) in files {
+            let f = dir.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let e = Engine::open_with_data(dir.path(), data.path()).unwrap();
+        e.index().unwrap();
+        (dir, data, e)
+    }
+
+    /// A call: its line, how sure it is, and the path and name of what it reaches.
+    type Told = (u32, Confidence, Option<(String, String)>);
+
+    /// The calls of a story, in order, as `unit_calls` has them.
+    fn story_calls(items: &[StoryItem], out: &mut Vec<Told>) {
+        for it in items {
+            match it {
+                StoryItem::Call {
+                    line,
+                    confidence,
+                    target,
+                    ..
+                } => out.push((
+                    *line,
+                    *confidence,
+                    target.as_ref().map(|t| (t.path.clone(), t.name.clone())),
+                )),
+                StoryItem::Block { children, .. } => story_calls(children, out),
+                StoryItem::Exit { .. } => {}
+            }
+        }
+    }
+
+    /// The file page is built on `Engine::told_units`. It must say what `Engine::story` says
+    /// one call deep, for every unit: a change on the story side has to show up here, not as
+    /// a file page that disagrees with the Story view.
+    #[test]
+    fn unit_calls_are_the_calls_of_each_story() {
+        let (_dir, _data, e) = repo(&[
+            (
+                "src/store.ts",
+                "import { readFileSync } from \"node:fs\";\n\
+                 import { parse, type Item } from \"./parse\";\n\
+                 export class Store {\n\
+                 \x20 items: Item[] = [];\n\
+                 \x20 load(path: string) { this.items = parse(readFileSync(path, \"utf8\")); return this.count(); }\n\
+                 \x20 count() { return this.items.length; }\n\
+                 }\n\
+                 export function makeCounter() {\n\
+                 \x20 let n = 0;\n\
+                 \x20 function bump() { n += 1; return report(n); }\n\
+                 \x20 return { bump, reset() { n = 0; return report(n); } };\n\
+                 }\n\
+                 function report(n: number) { console.log(n); return n; }\n\
+                 export function run(path: string, hook: () => void) {\n\
+                 \x20 const s = new Store();\n\
+                 \x20 if (s.load(path) > 0) { hook(); unknownThing.go(); }\n\
+                 \x20 const c = makeCounter();\n\
+                 \x20 for (const i of s.items) { c.bump(); report(i.size); }\n\
+                 \x20 return c.reset();\n\
+                 }\n",
+            ),
+            (
+                "src/parse.ts",
+                "export interface Item { size: number }\n\
+                 export function parse(text: string): Item[] { return text.split(\"\\n\").map(toItem); }\n\
+                 function toItem(line: string): Item { return { size: line.length }; }\n",
+            ),
+            (
+                "crates/a/src/lib.rs",
+                "mod util;\n\
+                 pub struct Engine { n: u32 }\n\
+                 impl Engine {\n\
+                 \x20   pub fn new() -> Engine { Engine { n: util::start() } }\n\
+                 \x20   pub fn run(&self) -> u32 { let x = self.step(); if x > 1 { self.step() } else { util::twice(x) } }\n\
+                 \x20   fn step(&self) -> u32 { self.n + 1 }\n\
+                 }\n\
+                 #[cfg(test)]\n\
+                 mod tests {\n\
+                 \x20   use super::*;\n\
+                 \x20   #[test]\n\
+                 \x20   fn runs() { assert_eq!(Engine::new().run(), 2); }\n\
+                 }\n",
+            ),
+            (
+                "crates/a/src/util.rs",
+                "pub fn start() -> u32 { 0 }\npub fn twice(x: u32) -> u32 { x.saturating_mul(2) }\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "pkg/shop.py",
+                "import json\n\
+                 from .db import connect\n\n\
+                 class Cart:\n\
+                 \x20   def __init__(self):\n\
+                 \x20       self.db = connect()\n\
+                 \x20   def total(self):\n\
+                 \x20       return sum(self.prices())\n\
+                 \x20   def prices(self):\n\
+                 \x20       return [1, 2]\n\n\
+                 def checkout(cart):\n\
+                 \x20   c = Cart()\n\
+                 \x20   print(json.dumps(c.total()))\n\
+                 \x20   return helper(c)\n\n\
+                 def helper(c):\n\
+                 \x20   return c.total()\n",
+            ),
+            ("pkg/db.py", "def connect():\n    return object()\n"),
+            ("pkg/__init__.py", ""),
+        ]);
+        let mut units = 0;
+        let mut calls = 0;
+        for path in [
+            "src/store.ts",
+            "src/parse.ts",
+            "crates/a/src/lib.rs",
+            "crates/a/src/util.rs",
+            "pkg/shop.py",
+        ] {
+            let row = e.fresh_row(path).unwrap();
+            let told = e.unit_calls(&row);
+            let flows = e.flows(path).unwrap();
+            assert_eq!(
+                told.iter().map(|u| u.unit.as_str()).collect::<HashSet<_>>(),
+                flows.iter().map(|u| u.id.as_str()).collect::<HashSet<_>>(),
+                "every flow unit of {path} is told"
+            );
+            for u in &told {
+                let s = e.story(path, &u.unit, 1).unwrap();
+                let mut want = Vec::new();
+                story_calls(&s.items, &mut want);
+                let got: Vec<_> = u
+                    .calls
+                    .iter()
+                    .map(|c| (c.line, c.confidence, c.target.clone()))
+                    .collect();
+                assert_eq!(got, want, "calls of {path} {}", u.unit);
+                assert_eq!(
+                    (u.external, u.unknown, u.hidden, u.truncated),
+                    (s.external, s.unknown, s.hidden, s.truncated),
+                    "counts of {path} {}",
+                    u.unit
+                );
+                assert_eq!(
+                    u.calls.iter().filter(|c| c.target.is_some()).count() as u32,
+                    s.resolved,
+                    "resolved calls of {path} {}",
+                    u.unit
+                );
+                units += 1;
+                calls += got.len();
+            }
+        }
+        // The repo above is not empty of calls: the equality is not between two empty lists.
+        assert!(units >= 10 && calls >= 10, "{units} units, {calls} calls");
+    }
+
+    fn text(lang: Language, src: &str) -> Option<(String, bool)> {
+        purpose(lang, src).map(|p| (p.text, p.doc))
+    }
+
+    #[test]
+    fn purpose_is_the_files_own_comment() {
+        assert_eq!(
+            text(
+                Language::Rust,
+                "//! Stories: a function's calls in order.\n//!\n//! More.\n\nuse x;\n"
+            ),
+            Some(("Stories: a function's calls in order.".into(), true))
+        );
+        assert_eq!(
+            text(
+                Language::TypeScript,
+                "// The file view: cards on the left,\n// a map on the right.\nimport a from \"a\";\n"
+            ),
+            Some((
+                "The file view: cards on the left, a map on the right.".into(),
+                false
+            ))
+        );
+        assert_eq!(
+            text(
+                Language::Python,
+                "#!/usr/bin/env python\n\"\"\"Loads the config.\n\nDetails.\n\"\"\"\nimport os\n"
+            ),
+            Some(("Loads the config.".into(), true))
+        );
+        assert_eq!(
+            text(Language::Python, "'''One line.'''\n"),
+            Some(("One line.".into(), true))
+        );
+        assert_eq!(
+            text(
+                Language::Go,
+                "// Package relay forwards events.\npackage relay\n"
+            ),
+            Some(("Package relay forwards events.".into(), true))
+        );
+        assert_eq!(
+            text(
+                Language::TypeScript,
+                "/**\n * @fileoverview Routes for the gateway.\n */\nexport const a = 1;\n"
+            ),
+            Some(("Routes for the gateway.".into(), true))
+        );
+    }
+
+    #[test]
+    fn purpose_skips_what_is_not_about_the_file() {
+        // The comment of the first declaration.
+        assert_eq!(
+            text(
+                Language::TypeScript,
+                "/** Adds one. */\nexport function inc() {}\n"
+            ),
+            None
+        );
+        assert_eq!(text(Language::Rust, "/// A thing.\npub struct A;\n"), None);
+        // A licence, then the real comment.
+        assert_eq!(
+            text(
+                Language::TypeScript,
+                "/* Copyright 2020 Someone. Licensed under MIT. */\n\n// Parses dates.\n\nimport x from \"x\";\n"
+            ),
+            Some(("Parses dates.".into(), false))
+        );
+        // Directives only.
+        assert_eq!(
+            text(
+                Language::TypeScript,
+                "// @ts-nocheck\n/* eslint-disable */\nimport x from \"x\";\n"
+            ),
+            None
+        );
+        assert_eq!(text(Language::TypeScript, "import x from \"x\";\n"), None);
+        assert_eq!(text(Language::Json, "{}"), None);
+    }
+
+    #[test]
+    fn folders_open_the_largest_first() {
+        let paths = [
+            "src/agents/a.ts",
+            "src/agents/b.ts",
+            "src/agents/tools/c.ts",
+            "src/gateway/d.ts",
+            "ui/e.ts",
+        ];
+        let g = folders(&paths, 5);
+        let names: Vec<(&str, usize)> = g.iter().map(|(f, i)| (f.as_str(), i.len())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("src/agents", 2),
+                ("src/agents/tools", 1),
+                ("src/gateway", 1),
+                ("ui", 1)
+            ]
+        );
+        // With room for two, `src` stays whole.
+        let g = folders(&paths, 2);
+        let names: Vec<(&str, usize)> = g.iter().map(|(f, i)| (f.as_str(), i.len())).collect();
+        assert_eq!(names, vec![("src", 4), ("ui", 1)]);
+        // A single chain of folders is the folder at its end.
+        let g = folders(&["a/b/c/x.rs", "a/b/c/y.rs"], 3);
+        assert_eq!(g, vec![("a/b/c".to_string(), vec![0, 1])]);
+        // More parts than fit: all are returned, largest first, for the caller to count.
+        let g = folders(&["a/1", "b/1", "b/2", "c/1"], 2);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0].0, "b");
+    }
+}

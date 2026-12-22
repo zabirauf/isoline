@@ -502,7 +502,6 @@ for (const k of Object.keys(api) as (keyof typeof api)[]) {
 
 // ---------- caches for data that does not change while a file's content hash is the same ----------
 const sourceCache = new Map<string, Promise<SourceSlice>>();
-const flowCache = new Map<string, Promise<FlowUnit>>();
 
 /** get_source, memoized per path and range until `invalidate(path)`. */
 export function cachedSource(path: string, start?: number, end?: number): Promise<SourceSlice> {
@@ -516,19 +515,6 @@ export function cachedSource(path: string, start?: number, end?: number): Promis
   return p;
 }
 
-export function cachedFlow(path: string, unit: string): Promise<FlowUnit> {
-  const k = `${path}\u0000${unit}`;
-  let p = flowCache.get(k);
-  if (!p) {
-    p = api.getFlow(path, unit);
-    p.catch(() => flowCache.delete(k));
-    flowCache.set(k, p);
-  }
-  return p;
-}
-
 export function invalidate(path?: string) {
-  for (const c of [sourceCache, flowCache] as Map<string, unknown>[]) {
-    for (const k of [...c.keys()]) if (!path || k.startsWith(path + "\u0000")) c.delete(k);
-  }
+  for (const k of [...sourceCache.keys()]) if (!path || k.startsWith(path + "\u0000")) sourceCache.delete(k);
 }

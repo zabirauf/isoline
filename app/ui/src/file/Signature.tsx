@@ -5,8 +5,7 @@
 import { Fragment, memo } from "react";
 import type { SigInfo } from "../ipc/bindings/SigInfo";
 import type { SymbolTarget } from "../ipc/bindings/SymbolTarget";
-import { cutTokens, layoutSig, tokenizeType, TYPE_MAX, type ParamView, type TargetIndex } from "../lib/sig";
-import type { Detail } from "../lib/prefs";
+import { cutTokens, layoutSig, tokenizeType, TYPE_MAX, type Detail, type ParamView, type TargetIndex } from "../lib/sig";
 import { usePeek, type PeekSubject } from "../components/Peek";
 
 export interface TypeLinkHandlers {

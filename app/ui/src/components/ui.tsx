@@ -46,8 +46,8 @@ export function RichText({ text }: { text: string }) {
 
 const TIER_WORD: Record<Tier, string> = { full: "full", outline: "outline", text: "text" };
 export const TIER_HELP: Record<Tier, string> = {
-  full: "Full support: function cards, dependency map, call flow and summaries.",
-  outline: "Outline: symbols and imports from the grammar's tags query. No call flow; edges are heuristic.",
+  full: "Full support: function cards, calls followed across files, and summaries.",
+  outline: "Outline: symbols and imports from the grammar's tags query. Calls are not followed; links to other files are less certain.",
   text: "Text: highlighting, search and a file summary. The file is not parsed.",
 };
 

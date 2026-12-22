@@ -1,29 +1,33 @@
-// Outline-tier and text-tier files: the whole file in Monaco, an outline list, and a sentence
-// saying why there are no cards, map or call flow.
+// Outline-tier and text-tier files: the whole file in Monaco, with the file's neighbourhood
+// (what it is for, who uses it, what it depends on), an outline list, and a sentence saying
+// why there are no function cards or stories.
 import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FileView } from "../ipc/bindings/FileView";
 import { lineRange, plural } from "../lib/format";
 import type { CodeContext } from "../editor/EditorHost";
 import { CodeView } from "../editor/CodeView";
-import { AiMark, Eyebrow, FilePath, RichText } from "../components/ui";
+import { AiMark, Eyebrow, RichText } from "../components/ui";
 import { FileHeader } from "./FileHeader";
 import { AiLine } from "../components/AiLine";
 import type { FileAi } from "../lib/aiRuns";
 import { getPrefs, subscribePrefs } from "../lib/prefs";
+import { Neighbourhood } from "./Neighbourhood";
 import { Splitter, initialSplit } from "./Splitter";
+import "./file.css";
 
 export function tierSentence(view: FileView): string {
   if (view.tier === "outline")
-    return `${view.langLabel} is in the outline tier: Isoline reads its symbols and imports from the grammar's tags query, so there are no function cards, dependency map or call flow, and edges to other files are heuristic.`;
-  return `${view.langLabel} is in the text tier: the file is not parsed, so there is no outline, dependency map or call flow. You get highlighting and search.`;
+    return `${view.langLabel} is in the outline tier: Isoline reads its symbols and imports from the grammar's tags query, so there are no function cards and no stories of what its functions call, and links to other files are less certain.`;
+  return `${view.langLabel} is in the text tier: the file is not parsed, so there is no outline and no calls. You get highlighting, search, and the files that import it.`;
 }
 
-export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummarize }: { view: FileView; focusLine?: number | null; onOpenFile(path: string): void; ai: FileAi; onOpenAi(): void; onSummarize(): void }) {
+export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummarize }: { view: FileView; focusLine?: number | null; onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void; ai: FileAi; onOpenAi(): void; onSummarize(): void }) {
   const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
   const [reveal, setReveal] = useState<{ line: number; n: number } | null>(focusLine ? { line: focusLine, n: 0 } : null);
   const [split] = useState(initialSplit);
   const [why, setWhy] = useState(false);
   const mainRef = useRef<HTMLDivElement>(null);
+  const show = (line: number) => setReveal((r) => ({ line, n: (r?.n ?? 0) + 1 }));
   const context = useMemo<CodeContext>(
     () => ({
       path: view.path,
@@ -50,13 +54,14 @@ export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummari
               <AiLine ai={ai} hidden={prefs.aiNoticeHidden} onOpenAi={onOpenAi} onSummarize={onSummarize} />
               <Eyebrow>{view.tier === "outline" ? "Outline tier" : "Text tier"}</Eyebrow>
               <p>
-                {view.tier === "outline" ? "No call flow or dependency map for this language." : "This file is not parsed: no outline, map or call flow."}{" "}
+                {view.tier === "outline" ? "No function cards or stories for this language: its calls are not followed." : "This file is not parsed: no outline and no calls."}{" "}
                 <button type="button" className="link-quiet" aria-expanded={why} onClick={() => setWhy(!why)}>
                   Why ›
                 </button>
               </p>
               {why && <p className="muted">{tierSentence(view)}</p>}
             </section>
+            <Neighbourhood view={view} compact onOpenFile={onOpenFile} onReveal={show} onSymbol={(_, line) => line && show(line)} />
             {view.tier === "outline" && (
               <section className="outline-list" aria-label="Outline">
                 <div className="group-h">
@@ -67,7 +72,7 @@ export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummari
                   <ul>
                     {view.outline.map((o) => (
                       <li key={o.name + o.start} style={{ paddingLeft: o.depth * 18 }}>
-                        <button type="button" className="outline-item" onClick={() => setReveal((r) => ({ line: o.start, n: (r?.n ?? 0) + 1 }))}>
+                        <button type="button" className="outline-item" onClick={() => show(o.start)}>
                           <span className="okind">{o.kind}</span>
                           <code>{o.name}</code>
                           <span className="iso-lines">{lineRange(o.start, o.end)}</span>
@@ -78,28 +83,6 @@ export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummari
                 ) : (
                   <p className="muted">The tags query found no symbols in this file.</p>
                 )}
-              </section>
-            )}
-            {view.modules.length > 0 && (
-              <section className="outline-list" aria-label="Imports">
-                <div className="group-h">
-                  <h2>Imports</h2>
-                  <span>{plural(view.modules.length, "module")}</span>
-                </div>
-                <ul className="imports">
-                  {view.modules.map((m) => (
-                    <li key={m.id}>
-                      {m.resolved ? (
-                        <button type="button" className="filelink" onClick={() => onOpenFile(m.resolved!)}>
-                          <FilePath path={m.id} />
-                        </button>
-                      ) : (
-                        <code className="ext">{m.id}</code>
-                      )}
-                      <span className="caption">{m.external ? "outside the repo" : m.resolved ? `→ ${m.resolved}` : "unresolved"} · L{m.line}</span>
-                    </li>
-                  ))}
-                </ul>
               </section>
             )}
           </div>

@@ -7,4 +7,8 @@ export type LinkEvidence = { fromPath: string, line: number, toPath: string,
 /**
  * Imported names, or the called function.
  */
-names: Array<string>, call: boolean, };
+names: Array<string>, call: boolean, 
+/**
+ * For a link that is neither an import nor a plain call: its kind (`command`).
+ */
+kind: string | null, };

@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import type { ModuleInfo } from "../ipc/bindings/ModuleInfo";
 import type { TreeNode } from "../ipc/bindings/TreeNode";
-import { dirname, fmtInt, middleEllipsis } from "../lib/format";
+import { dirname, fmtInt, siblingEllipsis } from "../lib/format";
 import { ModuleDot } from "./ui";
 import { usePeek } from "./Peek";
 
@@ -382,7 +382,9 @@ export const Sidebar = memo(function Sidebar({ repo, tree: fullTree, openPath, o
             const count = n.isDir ? (counts.get(n.path) ?? 0) : 0;
             // Room for the name: row minus indent, dot or twisty, badge, count, status dot and gaps.
             const room = width - indent - 14 - (badge ? 58 : 0) - (n.isDir ? 14 + 12 + String(count).length * 7 + (n.color ? 14 : 0) : 20) - (r.dir !== undefined ? 60 : 0);
-            const shown = middleEllipsis(n.name, Math.max(4, Math.floor(room / (n.isDir ? monoCharWidth() * 1.05 : monoCharWidth()))));
+            // The rows next to it at the same depth: a cut name must still differ from them.
+            const beside = [rows[i - 1], rows[i + 1]].filter((o) => o && o.depth === r.depth).map((o) => o.node.name);
+            const shown = siblingEllipsis(n.name, Math.max(4, Math.floor(room / (n.isDir ? monoCharWidth() * 1.05 : monoCharWidth()))), beside);
             const modName = n.module ? (moduleNames?.get(n.module) ?? n.module) : null;
             const title = modName ? `${n.path} · module: ${modName}` : n.path;
             return (

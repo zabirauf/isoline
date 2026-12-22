@@ -15,7 +15,7 @@ use iso_core::{FileId, Language, SymbolId};
 use parking_lot::{Condvar, Mutex};
 
 use super::classify::{Class, classify};
-use super::entries::Candidate;
+use super::entries::Entries;
 use super::manifests::{self, Packages};
 use crate::Engine;
 
@@ -65,7 +65,7 @@ pub(crate) struct Rows {
 
 impl Rows {
     /// From pairs sorted by their first member.
-    fn new(n: usize, pairs: &[(u32, u32)]) -> Rows {
+    pub fn new(n: usize, pairs: &[(u32, u32)]) -> Rows {
         let mut start = vec![0u32; n + 1];
         for p in pairs {
             start[p.0 as usize + 1] += 1;
@@ -150,6 +150,11 @@ pub(crate) struct Tables {
     pub uses: Links,
     /// The packages of the repo and their dependencies on each other.
     pub packages: Packages,
+    /// Links from a file to a function that are neither an import nor a plain call, such as a
+    /// command sent to another process: (from file, file of the function, position in `kinds`).
+    pub across: Vec<(u32, u32, u32)>,
+    /// The kinds of those links, as the index names them.
+    pub kinds: Vec<String>,
 }
 
 pub(crate) struct Data {
@@ -165,8 +170,8 @@ pub(crate) struct Data {
     file_symbols: Vec<u32>,
 
     // Filled on first use.
-    pub docs: Mutex<HashMap<String, Option<String>>>,
-    pub entries: OnceLock<Vec<Candidate>>,
+    pub docs: Mutex<HashMap<String, Option<super::docs::Doc>>>,
+    pub entries: OnceLock<Entries>,
     pub views: Mutex<HashMap<String, Arc<ScopeView>>>,
     pub starts: Mutex<HashMap<(String, usize), Vec<EntryPoint>>>,
 }
@@ -265,11 +270,15 @@ impl Data {
         // Taken before reading: a write during the load makes the next call look again.
         let generation = eng.index.generation();
         let stamp = eng.index.read(iso_index::scope_stamp)?;
-        let (tables, saved) = match super::store::read(eng, &stamp) {
-            Some(t) => (t, true),
-            None => (read_index(eng)?, false),
+        let (tables, entries) = match super::store::read(eng, &stamp) {
+            Some((t, e)) => (t, Some(e)),
+            None => (read_index(eng)?, None),
         };
+        let saved = entries.is_some();
         let mut d = Data::new(tables, stamp);
+        if let Some(e) = entries {
+            let _ = d.entries.set(e);
+        }
         d.generation = AtomicU64::new(generation);
         d.took = t0.elapsed();
         d.saved = AtomicBool::new(saved);
@@ -285,7 +294,7 @@ impl Data {
         {
             return Ok(());
         }
-        super::store::write(eng, &self.stamp, &self.tables)
+        super::store::write(eng, &self.stamp, &self.tables, eng.entries_of(self))
     }
 
     fn new(tables: Tables, stamp: Stamp) -> Data {
@@ -374,6 +383,13 @@ impl Engine {
     /// changed something, the caller waits for the new copy: nothing would tell the UI to ask
     /// again.
     pub(crate) fn scope_data(self: &Arc<Self>) -> Result<Arc<Data>> {
+        let d = self.scope_tables()?;
+        // Which parts get a box depends on the flows, so no view is cut before they are known.
+        self.entries_of(&d);
+        Ok(d)
+    }
+
+    fn scope_tables(self: &Arc<Self>) -> Result<Arc<Data>> {
         let cache = &self.scope_cache;
         let kept = cache.state.lock().data.clone();
         let running = self.index_lock.try_lock().is_none();
@@ -410,7 +426,7 @@ impl Engine {
                 eng.scope_cache.done.notify_all();
                 // Ready before the page asks for it.
                 if let Ok(d) = got {
-                    eng.candidates_of(&d);
+                    eng.entries_of(&d);
                     // Only a faster start next time: a failure costs nothing now.
                     let _ = d.save(&eng);
                 }
@@ -435,7 +451,8 @@ pub(crate) fn symbol_id(s: &Symbol) -> SymbolId {
 }
 
 fn read_index(eng: &Engine) -> Result<Tables> {
-    let (files, testing, pairs, symbols, uses) = std::thread::scope(|s| {
+    let (files, testing, pairs, symbols, uses, other) = std::thread::scope(|s| {
+        let other = s.spawn(|| eng.index.read(other_links));
         let pairs = s.spawn(|| eng.index.read(iso_index::runtime_import_pairs));
         let symbols = s.spawn(|| eng.index.read(iso_index::scope_symbols));
         let uses = s.spawn(|| eng.index.read(iso_index::scope_uses));
@@ -450,6 +467,7 @@ fn read_index(eng: &Engine) -> Result<Tables> {
             pairs.join().map_err(lost)??,
             symbols.join().map_err(lost)??,
             uses.join().map_err(lost)??,
+            other.join().map_err(lost)??,
         ))
     })?;
     let testing: std::collections::HashSet<i64> = testing.into_iter().collect();
@@ -523,6 +541,22 @@ fn read_index(eng: &Engine) -> Result<Tables> {
     }
     let calls = Links::new(syms.len(), calls);
     let uses = Links::new(syms.len(), all);
+    let mut kinds: Vec<String> = Vec::new();
+    let mut across = Vec::new();
+    for (from, to, kind) in other {
+        if let (Some(&a), Some(&b)) = (by_id.get(&from), by_id.get(&to))
+            && a != b
+        {
+            let k = kinds.iter().position(|k| *k == kind).unwrap_or_else(|| {
+                kinds.push(kind);
+                kinds.len() - 1
+            });
+            across.push((a, b, k as u32));
+            // They place the parts as a call does.
+            between.push((a, b));
+        }
+    }
+    across.sort_unstable();
 
     let links = Links::new(n, with_calls(&paths, &imports, between));
     let found: Vec<(u32, &str)> = (0..n)
@@ -541,7 +575,42 @@ fn read_index(eng: &Engine) -> Result<Tables> {
         calls,
         uses,
         packages,
+        across,
+        kinds,
     })
+}
+
+/// Kinds of edges that the map counts as imports, calls and type uses.
+const PLAIN_KINDS: &str = "'import', 'call', 'typeuse'";
+
+/// Resolved edges of every other kind, as (from file, file of the target, kind). The parser
+/// decides what kinds there are; the map shows whatever it finds, under the kind's own name.
+fn other_links(conn: &iso_index::rusqlite::Connection) -> Result<Vec<(i64, i64, String)>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT e.from_file, s.file_id, e.kind FROM edges e JOIN symbols s ON s.id = e.to_symbol
+         WHERE e.kind NOT IN ({PLAIN_KINDS})"
+    ))?;
+    Ok(st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<iso_index::rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Lines where one file reaches a function of another by an edge of another kind: (line,
+/// qualified name, kind).
+pub(crate) fn other_links_between(
+    conn: &iso_index::rusqlite::Connection,
+    from: FileId,
+    to: FileId,
+) -> Result<Vec<(u32, String, String)>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT e.line, s.qualified_name, e.kind FROM edges e JOIN symbols s ON s.id = e.to_symbol
+         WHERE e.from_file = ?1 AND s.file_id = ?2 AND e.kind NOT IN ({PLAIN_KINDS}) ORDER BY e.line"
+    ))?;
+    Ok(st
+        .query_map([from.as_i64(), to.as_i64()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<iso_index::rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The import pairs, and the pairs of files where one calls the other without importing it: Rust

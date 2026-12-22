@@ -1,6 +1,7 @@
 // Layout of the scope map: one folder's parts as rows of boxes, users on top. Pure functions, no
 // DOM. Links between rows that are not neighbours are routed through the gaps between boxes, so a
 // line never seems to end at a box it only passes.
+import type { EntryPoint } from "../ipc/bindings/EntryPoint";
 import type { ScopeBox } from "../ipc/bindings/ScopeBox";
 import type { ScopeLink } from "../ipc/bindings/ScopeLink";
 import type { ScopeView } from "../ipc/bindings/ScopeView";
@@ -31,6 +32,8 @@ export interface MapLayout {
 const SIZES: { density: Density; h: number; gap: number }[] = [
   { density: "full", h: 76, gap: 48 },
   { density: "medium", h: 58, gap: 38 },
+  // Rows closer together, before the descriptions are given up.
+  { density: "medium", h: 56, gap: 30 },
   { density: "small", h: 36, gap: 30 },
 ];
 /** Narrowest box: wide enough for a few words of description, or for a name when room is short. */
@@ -48,10 +51,40 @@ const TOP = 18;
 /** And below the last: the note under a box that most others use. */
 const BOTTOM = 20;
 
-export const linkWeight = (l: Pick<ScopeLink, "imports" | "calls">): number => l.imports + l.calls;
+type Counts = Pick<ScopeLink, "imports" | "calls"> & Partial<Pick<ScopeLink, "other">>;
+
+/** Places where one part reaches another: imports, calls, and links of any other kind. */
+export const linkWeight = (l: Counts): number => l.imports + l.calls + (l.other ?? []).reduce((n, k) => n + k.count, 0);
+
+/**
+ * The kind of a link that holds no import and no plain call: the parts reach each other some
+ * other way, such as a command sent to another process. Drawn apart from the rest, because it
+ * is not a call that a reader can follow in one program. `null` for an ordinary link.
+ */
+export function linkKind(l: Counts): string | null {
+  const other = l.other ?? [];
+  if (!other.length || l.imports + l.calls > 0) return null;
+  return [...other].sort((a, b) => b.count - a.count)[0].kind;
+}
+
+const KIND_NOUNS: Record<string, [one: string, many: string]> = {
+  command: ["command", "commands"],
+  "cross-language": ["call into another language", "calls into another language"],
+  rpc: ["remote call", "remote calls"],
+  route: ["route", "routes"],
+  event: ["event", "events"],
+};
+
+/** A link kind in words: "commands", "1 command". A kind the app has no words for keeps its name. */
+export function kindNoun(kind: string, n = 2): string {
+  const known = KIND_NOUNS[kind];
+  if (known) return known[n === 1 ? 0 : 1];
+  const plain = kind.replace(/[-_]+/g, " ");
+  return n === 1 ? `${plain} link` : `${plain} links`;
+}
 
 type LayoutBox = Pick<ScopeBox, "id" | "row">;
-type LayoutLink = Pick<ScopeLink, "from" | "to" | "imports" | "calls">;
+type LayoutLink = Pick<ScopeLink, "from" | "to" | "imports" | "calls"> & Partial<Pick<ScopeLink, "other">>;
 
 /** Rows in order, each sorted so that linked boxes sit near each other. Same input, same order. */
 export function orderRows(boxes: LayoutBox[], links: LayoutLink[]): string[][] {
@@ -126,7 +159,7 @@ export function layoutScope(boxes: LayoutBox[], links: LayoutLink[], width: numb
   // Descriptions are worth more than wide rows: wrap early while they still fit the height.
   const wide = wrapAt(WORDS_W);
   const tight = wrapAt(MIN_W);
-  const tries = [wide, tight].flatMap((rs) => SIZES.slice(0, 2).map((size) => ({ rs, size }))).concat([wide, tight].map((rs) => ({ rs, size: SIZES[2] })));
+  const tries = [wide, tight].flatMap((rs) => SIZES.slice(0, 2).map((size) => ({ rs, size }))).concat(SIZES.slice(2).flatMap((size) => [wide, tight].map((rs) => ({ rs, size }))));
   const { rs: wrapped, size } = tries.find((t) => need(t.rs, t.size) <= height) ?? tries[tries.length - 1];
   const lines = wrapped.flat();
   const rects = new Map<string, Rect>();
@@ -295,9 +328,7 @@ function gapNear(layout: MapLayout, line: number, x: number): { x: number; room:
 export function mainLinks(boxes: LayoutBox[], links: ScopeLink[]): ScopeLink[] {
   const row = new Map(boxes.map((b) => [b.id, b.row]));
   const users = usersOf(links);
-  // "61 more folders" tells less than a name.
-  const rest = (id: string) => (/(^|\/)\*(\.\*)?$/.test(id) ? 0.2 : 1);
-  const score = (l: ScopeLink) => (linkWeight(l) * rest(l.to)) / (users.get(l.to) ?? 1) / Math.max(1, (row.get(l.to) ?? 0) - (row.get(l.from) ?? 0));
+  const score = (l: ScopeLink) => linkWeight(l) / (users.get(l.to) ?? 1) / Math.max(1, (row.get(l.to) ?? 0) - (row.get(l.from) ?? 0));
   const ranked = links.filter((l) => !l.upward).sort((a, b) => score(b) - score(a));
   const keep = new Set<ScopeLink>();
   for (const b of boxes) {
@@ -372,14 +403,76 @@ export function relativeTo(path: string, dir: string): string {
 /** Group members carry no kind: a last segment with an extension is taken as a file. */
 export const looksLikeFile = (path: string): boolean => /[^/]\.[A-Za-z0-9]{1,6}$/.test(path);
 
-/** As many whole names as fit in some lines of `perLine` characters; at least one, cut if need be. */
-export function fitNames(names: string[], perLine: number, lines: number): string {
+export interface BoxLine {
+  /** What stands before the text when it is not the authors' own sentence. */
+  label: string | null;
+  text: string;
+  /** Names, set in the code font. */
+  names: boolean;
+  /** For the tooltip: where the text is from. */
+  source: string;
+}
+
+/** Where a sentence was read: "README.md", "the first comment of lib.rs", "package.json". */
+export function docSource(from: string | null): string | null {
+  if (!from) return null;
+  const name = from.slice(from.lastIndexOf("/") + 1);
+  if (/^readme(\.|$)/i.test(name) || /^(package\.json|cargo\.toml|pyproject\.toml|agents\.md|claude\.md)$/i.test(name)) return name;
+  return `the first comment of ${name}`;
+}
+
+/**
+ * What a box says under its name. The authors' own sentence when there is one; if not, what the
+ * folder holds, or the names that other code uses most. Never a sentence the app made up.
+ * `width`: characters that fit one line; `lines`: lines to fill.
+ */
+export function boxLine(b: Pick<ScopeBox, "doc" | "docFrom" | "parts" | "keySymbols" | "kind" | "starts" | "children">, width: number, lines: number): BoxLine | null {
+  if (b.doc) return { label: null, text: b.doc, names: false, source: `From ${docSource(b.docFrom) ?? "its own files"}` };
+  if (b.kind === "folder" && b.parts.length > 0) {
+    const label = "Holds";
+    const text = fitNames(b.parts, width - 3, lines, label.length + 1);
+    // Cut short, or the folder has more parts than are named here.
+    const more = text.split(", ").length < Math.max(b.parts.length, b.children);
+    return { label, text: more ? `${text}, …` : text, names: false, source: "No description in this folder: these are its main parts" };
+  }
+  if (b.kind === "file" && b.starts) return { label: null, text: "A program starts here.", names: false, source: "No comment at the top of this file. The index found a program start in it" };
+  if (b.keySymbols.length) {
+    const label = "Most used";
+    return { label, text: fitNames(b.keySymbols.map((k) => k.name), Math.floor(width * 0.92), lines, label.length + 1), names: true, source: "No description here: these are the names other code uses most" };
+  }
+  return null;
+}
+
+/** "Start here" in two lists: places where something starts, and functions that are only much used. */
+export function startLists(entries: EntryPoint[]): { starts: EntryPoint[]; used: EntryPoint[] } {
+  return { starts: entries.filter((e) => e.kind !== "used"), used: entries.filter((e) => e.kind === "used") };
+}
+
+/** What kind of start an entry is, in a few words. */
+export function startText(e: Pick<EntryPoint, "kind" | "usedBy">): string {
+  switch (e.kind) {
+    case "main":
+      return "Program start";
+    case "command":
+      return "Command";
+    case "handler":
+      return "Runs on a request or an event";
+    case "export":
+      return e.usedBy > 0 ? "Starts a part of the program" : "Exported, and no call to it was found here";
+    case "used":
+      return e.usedBy === 1 ? "Called from 1 place outside" : `Called from ${e.usedBy} places outside`;
+  }
+}
+
+/** As many whole names as fit in some lines of `perLine` characters; at least one, cut if need be.
+    `taken`: characters of the first line that a label before the names uses. */
+export function fitNames(names: string[], perLine: number, lines: number, taken = 0): string {
   const out: string[] = [];
   let line = 1;
-  let used = 0;
+  let used = taken;
   for (const n of names) {
-    const next = used ? used + 2 + n.length : n.length;
-    if (next > perLine && used) {
+    const next = out.length ? used + 2 + n.length : used + n.length;
+    if (next > perLine && out.length) {
       if (++line > lines || n.length > perLine) break;
       used = n.length;
     } else used = next;

@@ -5,21 +5,33 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
+use iso_core::ipc::EntryKind;
 use iso_core::{Language, hash64};
 
 use super::classify::Class;
 use super::data::{Links, Rows, Stamp, Symbol, Tables};
+use super::entries::{Candidate, Entries};
 use crate::Engine;
 
-/// Change this when the tables or the rules behind them change (`classify`, `manifests`).
-const FORMAT: u32 = 1;
+/// Change this when the tables or the rules behind them change (`classify`, `manifests`,
+/// `entries`).
+const FORMAT: u32 = 2;
+
+const KINDS: [EntryKind; 5] = [
+    EntryKind::Main,
+    EntryKind::Command,
+    EntryKind::Handler,
+    EntryKind::Export,
+    EntryKind::Used,
+];
 
 fn file(eng: &Engine) -> PathBuf {
     eng.index.path().with_file_name("scope.bin")
 }
 
-/// The tables for this state of the index, if the file has them.
-pub(super) fn read(eng: &Engine, stamp: &Stamp) -> Option<Tables> {
+/// The tables for this state of the index and the entry points found in them, if the file has
+/// them.
+pub(super) fn read(eng: &Engine, stamp: &Stamp) -> Option<(Tables, Entries)> {
     let bytes = std::fs::read(file(eng)).ok()?;
     let (sum, body) = bytes.split_at_checked(8)?;
     // The head first: a file of another state is not worth a checksum.
@@ -28,10 +40,11 @@ pub(super) fn read(eng: &Engine, stamp: &Stamp) -> Option<Tables> {
         return None;
     }
     let t = tables(&mut r)?;
-    r.0.is_empty().then_some(t)
+    let e = entries(&mut r, &t)?;
+    r.0.is_empty().then_some((t, e))
 }
 
-pub(super) fn write(eng: &Engine, stamp: &Stamp, t: &Tables) -> Result<()> {
+pub(super) fn write(eng: &Engine, stamp: &Stamp, t: &Tables, e: &Entries) -> Result<()> {
     let mut out = vec![0; 8];
     put_text(&mut out, &head(stamp));
     let paths: Vec<&str> = t.paths.iter().map(|p| &**p).collect();
@@ -63,6 +76,33 @@ pub(super) fn write(eng: &Engine, stamp: &Stamp, t: &Tables) -> Result<()> {
         }),
     );
     put_text(&mut out, &serde_json::to_string(&t.packages)?);
+    ensure!(
+        t.kinds.iter().all(|k| !k.contains('\0')),
+        "a kind has a zero"
+    );
+    put_text(&mut out, &t.kinds.join("\0"));
+    put(&mut out, t.across.iter().map(|a| a.0));
+    put(&mut out, t.across.iter().map(|a| a.1));
+    put(&mut out, t.across.iter().map(|a| a.2));
+
+    let kind = |c: &Candidate| KINDS.iter().position(|k| *k == c.kind).unwrap_or(0) as u32;
+    put(&mut out, e.list.iter().map(|c| c.symbol));
+    put(&mut out, e.list.iter().map(kind));
+    put(&mut out, e.list.iter().map(|c| c.reach));
+    put(&mut out, e.list.iter().map(|c| c.size as u32));
+    put(&mut out, e.list.iter().map(|c| (c.size >> 32) as u32));
+    put(&mut out, e.list.iter().map(|c| c.nesting));
+    put(
+        &mut out,
+        e.list
+            .iter()
+            .map(|c| c.starts as u32 | (c.tooling as u32) << 1),
+    );
+    put(&mut out, e.through.start.iter().copied());
+    put(&mut out, e.through.to.iter().copied());
+    put(&mut out, e.share.iter().map(|s| s.to_bits()));
+    put(&mut out, [e.flows].into_iter());
+    put(&mut out, e.programs.iter().copied());
     let sum = hash64(&out[8..]).to_le_bytes();
     out[..8].copy_from_slice(&sum);
 
@@ -175,5 +215,69 @@ fn tables(r: &mut Reader) -> Option<Tables> {
         })
         .collect();
     t.packages = serde_json::from_str(r.text()?).ok()?;
+    let kinds = r.text()?;
+    if !kinds.is_empty() {
+        t.kinds = kinds.split('\0').map(String::from).collect();
+    }
+    let (from, to, kind) = (r.values()?, r.values()?, r.values()?);
+    if to.len() != from.len() || kind.len() != from.len() {
+        return None;
+    }
+    let files = t.paths.len() as u32;
+    for i in 0..from.len() {
+        if from[i] >= files || to[i] >= files || kind[i] as usize >= t.kinds.len() {
+            return None;
+        }
+        t.across.push((from[i], to[i], kind[i]));
+    }
     Some(t)
+}
+
+fn entries(r: &mut Reader, t: &Tables) -> Option<Entries> {
+    let (symbol, kind, reach) = (r.values()?, r.values()?, r.values()?);
+    let (low, high, nesting, flags) = (r.values()?, r.values()?, r.values()?, r.values()?);
+    let n = symbol.len();
+    if [&kind, &reach, &low, &high, &nesting, &flags]
+        .iter()
+        .any(|v| v.len() != n)
+    {
+        return None;
+    }
+    let list = (0..n)
+        .map(|i| {
+            Some(Candidate {
+                symbol: Some(symbol[i]).filter(|&s| (s as usize) < t.symbols.len())?,
+                kind: *KINDS.get(kind[i] as usize)?,
+                reach: reach[i],
+                starts: flags[i] & 1 != 0,
+                size: ((high[i] as u64) << 32) | low[i] as u64,
+                nesting: nesting[i],
+                tooling: flags[i] & 2 != 0,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let through = Rows {
+        start: r.values()?,
+        to: r.values()?,
+    };
+    let share: Vec<f32> = r.values()?.into_iter().map(f32::from_bits).collect();
+    let flows = *r.values()?.first()?;
+    let programs = r.values()?;
+    // The rows are walked without a look at their bounds.
+    let whole = through.start.len() == t.paths.len() + 1
+        && through.start.is_sorted()
+        && through
+            .start
+            .last()
+            .is_some_and(|&l| l as usize == through.to.len())
+        && share.len() == through.to.len()
+        && through.to.iter().all(|&f| f < flows)
+        && programs.iter().all(|&p| (p as usize) < t.paths.len());
+    whole.then_some(Entries {
+        list,
+        through,
+        share,
+        flows,
+        programs,
+    })
 }

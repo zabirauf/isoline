@@ -65,13 +65,19 @@ describe("detail-level persistence", () => {
     return { data, getItem: (k) => data[k] ?? null, setItem: (k, v) => void (data[k] = v) };
   };
 
-  it("defaults to Read and survives a save and load", () => {
+  it("defaults to cards and survives a save and load", () => {
     const s = mem();
     expect(loadPrefs(s)).toEqual(DEFAULT_PREFS);
-    savePrefs({ ...DEFAULT_PREFS, detail: "glance", mapExternal: true }, s);
+    savePrefs({ ...DEFAULT_PREFS, detail: "glance", hintSeen: true }, s);
     expect(Object.keys(s.data)).toEqual([PREFS_KEY]);
     expect(loadPrefs(s).detail).toBe("glance");
-    expect(loadPrefs(s).mapExternal).toBe(true);
+    expect(loadPrefs(s).hintSeen).toBe(true);
+  });
+
+  it("reads the third level of older versions as cards", () => {
+    const s = mem();
+    s.setItem(PREFS_KEY, JSON.stringify({ detail: "dig" }));
+    expect(loadPrefs(s).detail).toBe("read");
   });
 
   it("ignores bad values and unknown keys", () => {
@@ -83,7 +89,7 @@ describe("detail-level persistence", () => {
     expect(loadPrefs(null)).toEqual(DEFAULT_PREFS);
   });
 
-  it("maps keys 1 to 3 to the levels", () => {
-    expect([detailForKey("1"), detailForKey("2"), detailForKey("3"), detailForKey("4")]).toEqual(["glance", "read", "dig", null]);
+  it("maps keys 1 and 2 to the levels", () => {
+    expect([detailForKey("1"), detailForKey("2"), detailForKey("3")]).toEqual(["glance", "read", null]);
   });
 });

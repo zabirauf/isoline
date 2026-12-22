@@ -1,0 +1,117 @@
+/* The file page: the neighbourhood beside the cards, the drawing of calls inside the file, and
+   the relation rows on a card. Colors, fonts and radii come from tokens.css. */
+
+/* ---------- right pane ---------- */
+.rbar-note { margin-left: auto; font-size: 12px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-scroll { position: absolute; inset: 0; overflow: auto; }
+.stage > .whole-file { position: absolute; inset: 0; display: flex; flex-direction: column; }
+
+/* ---------- neighbourhood ---------- */
+.nb { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 60px; max-width: 860px; }
+.nb-compact { padding: 0; gap: 12px; }
+.nb-sec { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.nb-compact .nb-sec { padding: 10px 12px; gap: 8px; }
+.nb-used { border-top: 3px solid var(--user); }
+.nb-deps { border-top: 3px solid var(--accent); }
+.nb-sec p { margin: 0; max-width: 72ch; }
+.nb-h { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.nb-h h2 { font: 600 15px/1.2 var(--font-display); margin: 0; }
+.nb-h > span { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.nb-toggle { margin-left: auto; }
+.nb-lead { font-size: 15px; line-height: 1.5; }
+.nb-facts { font-size: 12.5px; color: var(--muted); }
+.nb-facts-lead { font-size: 14px; color: var(--ink); }
+.nb-none { font-size: 13px; }
+.nb-more { align-self: flex-start; }
+
+/* who uses it: one row per symbol, opened to the lines that prove each use */
+.nb-uses { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.nb-use { padding: 7px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.nb-uses > .nb-use:first-child { border-top: 0; padding-top: 0; }
+.nb-use-h { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.nb-twist { border: 0; background: none; padding: 0; width: 14px; flex: none; color: var(--muted); cursor: pointer; font-size: 11px; }
+.nb-twist:hover { color: var(--accent); }
+.nb-sym { border: 0; background: none; padding: 0; cursor: pointer; min-width: 0; text-align: left; color: var(--ink); }
+.nb-sym code { font: 600 13px var(--font-mono); overflow-wrap: anywhere; }
+.nb-sym:hover code { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+.nb-sym-plain { font-weight: 600; font-size: 13px; }
+.nb-kind { font: 11px var(--font-mono); color: var(--muted); flex: none; }
+.nb-count { margin-left: auto; flex: none; border: 0; background: none; padding: 0; cursor: pointer; font: 12px var(--font-body); color: var(--user); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.nb-count:hover { text-decoration: underline; text-underline-offset: 2px; }
+.nb-folders { padding-left: 20px; font: 11.5px var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-groups { padding-left: 20px; display: flex; flex-direction: column; gap: 8px; margin-top: 3px; }
+.nb-group { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.nb-folder { display: flex; align-items: baseline; gap: 6px; font: 12px var(--font-mono); color: var(--muted); min-width: 0; }
+.nb-folder .fpath { overflow-wrap: anywhere; }
+.nb-n { font: 11.5px var(--font-body); color: var(--muted); font-variant-numeric: tabular-nums; }
+.nb-tag { font: 600 10px var(--font-body); letter-spacing: .04em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; flex: none; }
+.nb-refs { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid var(--user-soft); display: flex; flex-direction: column; gap: 2px; }
+.nb-group.test .nb-refs { border-left-color: var(--line); }
+.nb-unused { display: flex; flex-direction: column; gap: 5px; padding-top: 8px; border-top: 1px solid var(--line); }
+.nb-unused .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* a use in another file: who, then where; the whole row opens that line */
+.use-ref { border: 0; background: none; padding: 0; cursor: pointer; display: inline-flex; align-items: baseline; gap: 6px; font-size: 12px; color: var(--ink); text-align: left; min-width: 0; max-width: 100%; }
+.use-ref code { font: 12px var(--font-mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.use-ref .use-at { font: 11.5px var(--font-mono); color: var(--muted); white-space: nowrap; }
+.use-ref .use-how { color: var(--muted); }
+.use-ref:hover code, .use-ref:hover .use-at { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+
+/* what it depends on */
+.nb-deps .nb-group { padding-top: 8px; border-top: 1px solid var(--line); gap: 5px; }
+.nb-deps .nb-h + .nb-group { border-top: 0; padding-top: 0; }
+.nb-depchips { display: flex; flex-wrap: wrap; gap: 4px; }
+.nb-file.iso-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-pkg { font: 11.5px var(--font-mono); color: var(--ext); }
+.nb-pkg.iso-chip { background: var(--ext-soft); border-color: transparent; }
+.nb-deplist { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr) max-content; gap: 3px 12px; align-items: baseline; font-size: 12px; }
+.nb-deplist li { display: contents; }
+.nb-deplist .nb-file { overflow-wrap: anywhere; }
+.nb-names { font: 11.5px var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.nb-dep-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.nb-compact .nb-deplist { grid-template-columns: minmax(0, 1fr) max-content; }
+.nb-compact .nb-names { display: none; }
+.chip-line { color: var(--muted); font-weight: 400; }
+.chip-test { color: var(--muted); border-style: dashed; }
+
+/* ---------- calls inside the file ---------- */
+.nb-draw { min-width: 0; overflow: hidden; }
+.inside { display: block; max-width: 100%; }
+.inside text { font: 11.5px var(--font-mono); fill: var(--ink); pointer-events: none; }
+.inside-box { cursor: pointer; outline: none; }
+.inside-box .box { fill: var(--surface); stroke: var(--line); stroke-width: 1; transition: opacity .12s; }
+.inside-box .stripe { fill: var(--user); }
+.inside-box .badge { fill: var(--user); font-weight: 600; font-size: 10.5px; }
+.inside-box:hover .box, .inside-box:focus-visible .box { stroke: var(--accent); }
+.inside-box.picked .box { stroke: var(--ink); stroke-width: 2; }
+.inside-edge { fill: none; stroke: var(--muted); stroke-opacity: .38; stroke-width: 1.1; transition: stroke-opacity .12s; }
+.inside-arrow path { fill: var(--muted); fill-opacity: .55; }
+.inside-arrow.dep path { fill: var(--accent); fill-opacity: 1; }
+.inside-arrow.user path { fill: var(--user); fill-opacity: 1; }
+.inside.focused .inside-edge { stroke-opacity: .1; }
+.inside.focused .inside-edge.dep { stroke: var(--accent); stroke-opacity: 1; stroke-width: 1.7; }
+.inside.focused .inside-edge.user { stroke: var(--user); stroke-opacity: 1; stroke-width: 1.7; }
+/* A dimmed box keeps its fill, so the lines behind it stay behind it. */
+.inside.focused .inside-box.dim text { fill-opacity: .38; }
+.inside.focused .inside-box.dim .stripe { fill-opacity: .35; }
+.inside-box.sel .box { stroke: var(--ink); stroke-width: 2; }
+.inside-box.dep .box { stroke: var(--accent); stroke-width: 1.5; fill: var(--accent-soft); }
+.inside-box.user .box { stroke: var(--user); stroke-width: 1.5; fill: var(--user-soft); }
+.nb-key { line-height: 1.6; }
+.key-stripe { display: inline-block; width: 3px; height: 11px; border-radius: 1.5px; background: var(--user); vertical-align: -1px; margin: 0 3px 0 2px; }
+.nb-calls { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+
+/* ---------- cards ---------- */
+.card-rel dd { align-items: baseline; gap: 4px 10px; }
+.card-rel dd .iso-chip { margin-right: -4px; }
+.card-rel dt { white-space: nowrap; }
+.card-rel .none { color: var(--muted); }
+.rel-rest { color: var(--muted); }
+.story-link { border-style: solid; }
+.callers-count { flex: none; font: 11.5px var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; cursor: default; }
+.callers-count.from-outside { color: var(--user); font-weight: 600; }
+.group-h span { min-width: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .inside-box .box, .inside-edge { transition: none; }
+}

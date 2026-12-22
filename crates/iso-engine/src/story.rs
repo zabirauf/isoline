@@ -528,6 +528,67 @@ fn throws(p: &Piece) -> bool {
     }
 }
 
+/// One call of a unit, as its story has it.
+pub(crate) struct ToldCall {
+    pub line: u32,
+    pub confidence: Confidence,
+    /// The function reached, when it is in the repo.
+    pub target: Option<(FileId, String)>,
+}
+
+/// One flow unit's calls as its story has them, before any callee is opened.
+pub(crate) struct ToldUnit {
+    pub unit: String,
+    pub owner: String,
+    pub calls: Vec<ToldCall>,
+    pub external: u32,
+    pub unknown: u32,
+    pub hidden: u32,
+    pub truncated: bool,
+}
+
+impl Engine {
+    /// Every flow unit of a file as a story tells it, one call deep, with one teller for the
+    /// whole file. The file page is built on these, so it cannot disagree with a story.
+    pub(crate) fn told_units(&self, file: FileId) -> Vec<ToldUnit> {
+        let t = Teller {
+            eng: self,
+            table: ExportTable::lazy(self),
+            files: Default::default(),
+            bodies: Default::default(),
+            foreign: Default::default(),
+        };
+        let Some(cx) = t.file(file) else {
+            return Vec::new();
+        };
+        let mut units: Vec<&FlowUnit> = cx.units.values().collect();
+        units.sort_by_key(|u| (u.start, u.id.as_str()));
+        units
+            .into_iter()
+            .map(|u| {
+                let body = t.body(&(file, u.id.clone()));
+                let shown = || body.calls.iter().take(MAX_CALLS);
+                let count = |r| shown().filter(|c| c.resolution == r).count() as u32;
+                ToldUnit {
+                    unit: u.id.clone(),
+                    owner: u.owner.clone(),
+                    calls: shown()
+                        .map(|c| ToldCall {
+                            line: c.line,
+                            confidence: c.confidence,
+                            target: c.target.clone(),
+                        })
+                        .collect(),
+                    external: count(StoryResolution::External),
+                    unknown: count(StoryResolution::Unknown),
+                    hidden: body.hidden,
+                    truncated: body.calls.len() > MAX_CALLS,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Turns one unit's flow items into the pieces a story shows.
 struct Walk<'a, 'b> {
     t: &'a Teller<'a>,

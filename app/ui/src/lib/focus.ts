@@ -1,5 +1,4 @@
 // Focus sets: what a selection depends on (accent) and what depends on it (user).
-// Ported from the prototype's focusSets / applyFocus.
 import type { FnCard } from "../ipc/bindings/FnCard";
 
 export type Target = { kind: "fn"; id: string } | { kind: "sym"; id: string };
@@ -53,19 +52,6 @@ export function focusSets(cards: CardLike[], t: Target, opt: FocusOptions): Focu
   return { deps, users, syms };
 }
 
-/** Edge classification for a focused map: `to` is a card name, or "s:<symbol>" for an imported symbol. */
-export function edgeFocus(from: string, to: string, t: Target, S: FocusSets, transitive: boolean): { dep: boolean; user: boolean } {
-  const isSym = to.startsWith("s:");
-  const tid = isSym ? to.slice(2) : to;
-  if (t.kind === "fn") {
-    return {
-      dep: (from === t.id || (transitive && S.deps.has(from))) && (isSym ? S.syms.has(tid) : S.deps.has(tid)),
-      user: S.users.has(from) && (tid === t.id || (transitive && S.users.has(tid))),
-    };
-  }
-  return { dep: false, user: S.users.has(from) && ((isSym && tid === t.id) || (transitive && !isSym && S.users.has(tid))) };
-}
-
 export type CardState = "sel" | "dep" | "user" | "dim" | null;
 
 /** How one card shows in the reading list for the committed selection. */
@@ -76,5 +62,3 @@ export function cardState(name: string, sel: Target | null, S: FocusSets | null)
   if (S.users.has(name)) return "user";
   return "dim";
 }
-
-export const sameTarget = (a: Target | null, b: Target | null) => !!a && !!b && a.kind === b.kind && a.id === b.id;

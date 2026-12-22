@@ -1,6 +1,8 @@
 //! Read-side operations: file view, call flow, source, tree, search, impact.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+mod neighbourhood;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, anyhow};
 use iso_core::cache::DerivedKind;
@@ -126,7 +128,8 @@ impl Engine {
             .ok_or_else(|| anyhow!("not indexed: {path}"))
     }
 
-    /// Everything the reading list and the dependency map need for one file.
+    /// Everything the file page needs: the function cards, and the file's neighbourhood. What
+    /// it says about calls inside the file comes from the story of each function.
     pub fn file_view(self: &std::sync::Arc<Self>, path: &str) -> Result<FileView> {
         let row = self.fresh_row(path)?;
         let facts = self.facts_for(&row)?;
@@ -136,6 +139,11 @@ impl Engine {
             std::fs::read_to_string(self.root.join(path)).unwrap_or_default()
         };
         let src_lines: Vec<&str> = source.lines().collect();
+        let purpose = if row.tier == Tier::Text {
+            neighbourhood::purpose(row.lang, &head_of(&self.root.join(path)))
+        } else {
+            neighbourhood::purpose(row.lang, &source)
+        };
         let mut imports = self
             .index
             .read(|c| iso_index::imports_for_file(c, row.id))?;
@@ -183,20 +191,7 @@ impl Engine {
             .enumerate()
             .map(|(i, s)| (s.qualified_name.clone(), i))
             .collect();
-        let top_by_name: HashMap<&str, usize> = card_syms
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.parent.is_none())
-            .map(|(i, s)| (s.name.as_str(), i))
-            .collect();
-        let types: HashSet<&str> = facts
-            .symbols
-            .iter()
-            .filter(|s| s.kind.is_type_like() || s.kind == SymbolKind::Impl)
-            .map(|s| s.name.as_str())
-            .collect();
         let n = card_syms.len();
-        let mut calls: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); n];
         let mut uses: Vec<Vec<String>> = vec![Vec::new(); n];
         let mut type_uses: Vec<Vec<String>> = vec![Vec::new(); n];
         let import_local: HashSet<&str> = binds.keys().map(|s| s.as_str()).collect();
@@ -220,21 +215,6 @@ impl Engine {
             let Some((_, from)) = card_of(q, &card_ix) else {
                 continue;
             };
-            let target = match c.receiver.as_deref() {
-                None => top_by_name.get(c.name.as_str()).copied(),
-                Some("this" | "self" | "Self" | "cls") => card_syms[from]
-                    .parent
-                    .as_ref()
-                    .and_then(|p| card_ix.get(&format!("{p}.{}", c.name)).copied()),
-                Some(r) if types.contains(r) => card_ix.get(&format!("{r}.{}", c.name)).copied(),
-                _ => None,
-            };
-            if let Some(t) = target {
-                if t != from {
-                    calls[from].entry(t).or_insert(c.line);
-                }
-                continue;
-            }
             let head = c
                 .receiver
                 .as_deref()
@@ -276,30 +256,32 @@ impl Engine {
             let u = uses[i].clone();
             type_uses[i].retain(|t| !u.contains(t));
         }
-        let mut g = Graph::new(n);
-        for (a, outs) in calls.iter().enumerate() {
-            for &b in outs.keys() {
-                g.add_edge(a, b);
-            }
-        }
-        let levels = iso_graph::layers(&g);
-        let mut called_by: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (a, outs) in calls.iter().enumerate() {
-            for &b in outs.keys() {
-                called_by[b].push(a);
-            }
-        }
         let flow_units = self.flow_units_for(&row, &source)?;
         let unit_ids: HashSet<&str> = flow_units.iter().map(|u| u.id.as_str()).collect();
+        // Calls between the cards: what the story of each function shows, one level deep.
+        let told = if flow_units.is_empty() {
+            Vec::new()
+        } else {
+            self.unit_calls(&row)
+        };
+        let inside = neighbourhood::in_file(&row.path, &card_syms, &told);
+        let mut calls: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut called_by: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut g = Graph::new(n);
+        for l in &inside.links {
+            let (a, b) = (card_ix[&l.from], card_ix[&l.to]);
+            g.add_edge(a, b);
+            calls[a].push(b);
+            called_by[b].push(a);
+        }
+        let levels = iso_graph::layers(&g);
+        let uses_of = self.file_uses(&row, &facts)?;
         let cached = self.cached_ai(&row, &facts, &flow_units);
         let summaries = &cached.summaries;
         let mut functions = Vec::with_capacity(n);
         for (i, s) in card_syms.iter().enumerate() {
             let id = SymbolId::new(&row.path, &s.qualified_name, s.kind);
-            let external_callers = self
-                .index
-                .read(|c| iso_index::external_caller_count(c, id, row.id))
-                .unwrap_or(0);
+            let external_callers = uses_of.callers.get(&id).copied().unwrap_or(0);
             let name_of = |j: &usize| card_syms[*j].qualified_name.clone();
             functions.push(FnCard {
                 id,
@@ -313,8 +295,10 @@ impl Engine {
                 signature: s.signature.clone(),
                 doc: s.doc.clone(),
                 level: levels[i],
-                calls: calls[i].keys().map(name_of).collect(),
+                calls: calls[i].iter().map(name_of).collect(),
                 called_by: called_by[i].iter().map(name_of).collect(),
+                story: inside.counts[i].clone(),
+                test: crate::story::is_test(&row.path, &s.qualified_name),
                 uses: uses[i].clone(),
                 type_uses: type_uses[i].clone(),
                 external_callers,
@@ -559,6 +543,10 @@ impl Engine {
             } else {
                 levels.iter().max().copied().unwrap_or(0) + 1
             },
+            purpose,
+            used_by: uses_of.view,
+            depends_on: neighbourhood::depends_on(&row, &imports, &all_files, &inside.outside),
+            links: inside.links,
             functions,
             types: types_out,
             modules,
@@ -1106,6 +1094,16 @@ pub struct CachedAi {
     /// One sentence per type, by qualified name.
     pub types: HashMap<String, String>,
     pub overview: Option<AiText>,
+}
+
+/// The start of a file that is not parsed, for its first comment.
+fn head_of(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(16 * 1024).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn is_ident(s: &str) -> bool {

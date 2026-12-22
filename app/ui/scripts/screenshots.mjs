@@ -19,8 +19,8 @@ const browser = await chromium.launch();
 const problems = [];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Screenshots show a returning reader (hint dismissed, call-flow key seen) unless `fresh`.
-const SEEN = JSON.stringify({ detail: "read", mapExternal: false, flowKeySeen: true, hintSeen: true, aiNoticeHidden: false });
+// Screenshots show a returning reader (hint dismissed) unless `fresh`.
+const SEEN = JSON.stringify({ detail: "read", hintSeen: true, aiNoticeHidden: false });
 
 async function newPage(scheme, query = "", fresh = false) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: scheme, deviceScaleFactor: 1 });
@@ -41,20 +41,17 @@ async function openLifecycle(page) {
   await page.keyboard.press("/");
   await page.keyboard.type("lifecycle.ts");
   await page.locator("#search-results li", { hasText: "src/agents/harness/lifecycle.ts" }).first().click();
-  await page.locator(".dmap .node").first().waitFor();
+  await page.locator(".iso-card").first().waitFor();
+  await page.locator(".nb-sec").first().waitFor();
   await wait(600);
 }
 
-async function focusAndStep(page) {
-  await page.locator('.card-h[aria-label="Focus runAgentHarnessLifecycleAttempt in the graph"]').click();
-  await page.locator(".ftree .iso-step").first().waitFor();
-  await wait(1400); // the flow lands in about one second
-  for (let i = 0; i < 3; i++) {
-    await page.keyboard.press("ArrowRight");
-    await wait(150);
-  }
-  await page.locator(".monaco-editor .mx-step-line").first().waitFor();
-  await wait(900);
+/** Focus a function: its card, and what it calls and who calls it in the drawing. */
+async function focusCard(page) {
+  await page.locator('.card-h[aria-label="Focus runAgentHarnessLifecycleAttempt"]').click();
+  await page.locator(".iso-card-sel").waitFor();
+  await page.locator(".nb-inside").scrollIntoViewIfNeeded();
+  await wait(600);
 }
 
 for (const scheme of ["light", "dark"]) {
@@ -69,23 +66,20 @@ for (const scheme of ["light", "dark"]) {
 
   const p2 = await newPage(scheme);
   await openLifecycle(p2);
-  await p2.screenshot({ path: `${out}/map-${scheme}.png` });
-  await focusAndStep(p2);
-  const pos = await p2.locator(".fpos").textContent();
-  if (!/^3 \/ \d+$/.test((pos ?? "").trim())) problems.push(`expected step 3, saw "${pos}"`);
-  await p2.screenshot({ path: `${out}/flow-${scheme}.png` });
-  // Drill into the controller method of step 3.
-  await p2.locator('.iso-step[data-i="2"] .iso-btn-drill').click();
-  await p2.mouse.move(5, 895);
-  await wait(1300);
-  const drillPos = (await p2.locator(".fpos").textContent())?.trim();
-  const curSteps = await p2.locator(".iso-step-cur").count();
-  if (drillPos?.startsWith("–") && curSteps) problems.push(`after drill the counter says "${drillPos}" but ${curSteps} step is highlighted`);
-  await p2.screenshot({ path: `${out}/flow-drill-${scheme}.png` });
+  await p2.screenshot({ path: `${out}/file-${scheme}.png` });
+  await focusCard(p2);
+  if (!(await p2.locator(".inside-box.sel").count())) problems.push("the focused function is not marked in the drawing");
+  if (!(await p2.locator(".inside-edge.dep").count())) problems.push("the focused function's calls are not marked in the drawing");
+  await p2.screenshot({ path: `${out}/file-focus-${scheme}.png` });
+  // The whole file beside the cards, at the focused function.
+  await p2.getByRole("tab", { name: "Code" }).click();
+  await p2.locator(".whole-file .monaco-editor .mx-step-line").first().waitFor();
+  await wait(700);
+  await p2.screenshot({ path: `${out}/file-code-${scheme}.png` });
   await p2.close();
 }
 
-// Progressive disclosure: peek, ⌘-hold, Glance, first run.
+// Progressive disclosure: peek, ⌘-hold, the list level, first run.
 {
   const page = await newPage("light");
   await openLifecycle(page);
@@ -106,7 +100,7 @@ for (const scheme of ["light", "dark"]) {
   await page.screenshot({ path: `${out}/glance-light.png` });
   // Go to definition and back: AgentHarness opens types.ts; ⌘[ returns with the same card focused.
   await page.keyboard.press("2");
-  await page.locator('.card-h[aria-label="Focus runAgentHarnessLifecycleAttempt in the graph"]').click();
+  await page.locator('.card-h[aria-label="Focus runAgentHarnessLifecycleAttempt"]').click();
   await wait(1200);
   await page.locator('.iso-card[data-card="runAgentHarnessLifecycleAttempt"] .iso-sig button.ty', { hasText: /^AgentHarness$/ }).first().click();
   await page.locator("h1", { hasText: "types.ts" }).waitFor();

@@ -4,7 +4,7 @@ export function StartScreen({ recent, onOpen, onPick, busy, error }: { recent: s
     <div className="start">
       <div className="start-box panel">
         <h1 className="display-heading">Read a repo summary first</h1>
-        <p>Open a repo to see each file as function cards grouped by layer, a dependency map, and every function's call flow, with the code one click away.</p>
+        <p>Open a repo to see its folders as a map, what happens when a function runs, and each file as function cards with who uses it, with the code one click away.</p>
         <button type="button" className="iso-btn" onClick={onPick} disabled={busy}>
           Open repo…
         </button>

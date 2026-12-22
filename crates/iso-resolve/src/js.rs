@@ -5,7 +5,10 @@
 //!
 //! 1. `oxc_resolver` with tsconfig auto-discovery (nearest `tsconfig.json` that owns the
 //!    importing file, its `extends` chain and project references), TypeScript extensions,
-//!    the ESM `./x.js` → `./x.ts` mapping, `index` barrels and `node_modules`.
+//!    the ESM `./x.js` → `./x.ts` mapping, `index` barrels and `node_modules`. Where a
+//!    JavaScript file has its types in a declaration file beside it (`x.mjs` and `x.d.mts`),
+//!    the JavaScript file is the answer, because that is where the functions are; an
+//!    `import type` gets the declaration file.
 //! 2. Workspace packages: every `package.json` in the repo with a `name` is a package that
 //!    resolves without `node_modules` being installed. Its `exports` map (or `main`, or an
 //!    `index` file, or `src/index`) picks the file.
@@ -31,12 +34,19 @@ pub struct JsResolver {
     /// The root as the file system reports it (symlinks resolved), for mapping results back.
     real_root: PathBuf,
     oxc: Oxc,
+    /// The same, declaration files first, for `import type`.
+    oxc_types: Oxc,
     /// Workspace package name → (package directory, repo-relative; parsed package.json).
     packages: HashMap<String, (String, Value)>,
 }
 
-/// Extensions tried for extensionless specifiers, TypeScript first.
+/// Extensions tried for extensionless specifiers, TypeScript first, a declaration file last.
 const EXTENSIONS: &[&str] = &[
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".json",
+];
+
+/// The same for `import type`: a declaration file before the JavaScript it describes.
+const TYPE_EXTENSIONS: &[&str] = &[
     ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
 ];
 
@@ -58,16 +68,26 @@ impl JsResolver {
             tsconfig: Some(TsconfigDiscovery::Auto),
             extensions: EXTENSIONS.iter().map(|s| s.to_string()).collect(),
             extension_alias: vec![
-                ext_alias(".js", &[".ts", ".tsx", ".d.ts", ".js", ".jsx"]),
+                ext_alias(".js", &[".ts", ".tsx", ".js", ".jsx", ".d.ts"]),
                 ext_alias(".jsx", &[".tsx", ".jsx"]),
-                ext_alias(".mjs", &[".mts", ".d.mts", ".mjs"]),
-                ext_alias(".cjs", &[".cts", ".d.cts", ".cjs"]),
+                ext_alias(".mjs", &[".mts", ".mjs", ".d.mts"]),
+                ext_alias(".cjs", &[".cts", ".cjs", ".d.cts"]),
             ],
             enforce_extension: EnforceExtension::Disabled,
             condition_names: CONDITIONS.iter().map(|s| s.to_string()).collect(),
             main_fields: vec!["module".into(), "main".into()],
             builtin_modules: true,
             ..ResolveOptions::default()
+        };
+        let type_options = ResolveOptions {
+            extensions: TYPE_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
+            extension_alias: vec![
+                ext_alias(".js", &[".ts", ".tsx", ".d.ts", ".js", ".jsx"]),
+                ext_alias(".jsx", &[".tsx", ".jsx"]),
+                ext_alias(".mjs", &[".mts", ".d.mts", ".mjs"]),
+                ext_alias(".cjs", &[".cts", ".d.cts", ".cjs"]),
+            ],
+            ..options.clone()
         };
         let mut packages = HashMap::new();
         for rel in &repo.files {
@@ -88,10 +108,12 @@ impl JsResolver {
                 packages.entry(name.to_string()).or_insert((dir, pkg));
             }
         }
+        let oxc = Oxc::new(options);
         JsResolver {
             repo: repo.clone(),
             real_root,
-            oxc: Oxc::new(options),
+            oxc_types: oxc.clone_with_options(type_options),
+            oxc,
             packages,
         }
     }
@@ -118,8 +140,14 @@ impl JsResolver {
         (self.repo.contains(&rel) && !rel.split('/').any(|s| s == "node_modules")).then_some(rel)
     }
 
-    fn oxc_file(&self, from_abs: &Path, spec: &str) -> Result<Option<String>, ResolveError> {
-        let r = self.oxc.resolve_file(from_abs, spec)?;
+    fn oxc_file(
+        &self,
+        from_abs: &Path,
+        spec: &str,
+        types: bool,
+    ) -> Result<Option<String>, ResolveError> {
+        let oxc = if types { &self.oxc_types } else { &self.oxc };
+        let r = oxc.resolve_file(from_abs, spec)?;
         Ok(self.in_repo(r.path()))
     }
 
@@ -171,7 +199,7 @@ impl Resolver for JsResolver {
         }
         let from_abs = self.real_root.join(from_rel);
         let bare = is_bare(spec);
-        match self.oxc_file(&from_abs, spec) {
+        match self.oxc_file(&from_abs, spec, import.type_only) {
             Ok(Some(rel)) => return Resolution::File(rel),
             Err(ResolveError::Builtin { resolved, .. }) => {
                 return Resolution::External(

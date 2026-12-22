@@ -1263,6 +1263,12 @@ pub enum StoryItem {
         target: Option<StoryTarget>,
         /// Package, for external calls; the receiver's type for unknown ones, when known.
         external: Option<String>,
+        /// Set when this is not a direct call: `command` when the callee is reached by its
+        /// name across a process boundary (a Tauri command). Draw it as less certain than a
+        /// call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        via: Option<StoryVia>,
         /// What happens inside the callee.
         children: Vec<StoryItem>,
         /// The callee has calls that are not in `children` (depth or size limit).
@@ -1318,6 +1324,7 @@ ipc_enum! {
     pub enum ScopeKind { Folder, File, Group }
     pub enum EntryKind { Main, Command, Handler, Export, Used }
     pub enum StoryResolution { Repo, External, Unknown }
+    pub enum StoryVia { Command }
     pub enum ChapterKind { Core, Support, Tests, Config, Docs }
     pub enum DiagramKind { Sequence, Dataflow, Architecture }
     pub enum UseKind { Call, Import, Type }

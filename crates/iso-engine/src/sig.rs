@@ -167,9 +167,19 @@ fn param(p: &str) -> ParamInfo {
 /// Parse a declaration head. Returns empty parameters when no parameter list is found.
 pub fn parse(head: &str) -> SigInfo {
     let d = depths(head);
+    // Rust's `pub(crate)` and `pub(in a::b)` are a visibility, not a parameter list.
+    let from = match head.trim_start().strip_prefix("pub(") {
+        Some(rest) => rest
+            .find(')')
+            .map_or(0, |i| head.len() - rest.len() + i + 1),
+        None => 0,
+    };
     // The parameter list is the first `(` at depth 0 (after any generic parameters, which
     // are deeper). For `const f = (a) => …` and `def f(a):` alike.
-    let Some(&(open, _, _)) = d.iter().find(|(_, c, dep)| *c == '(' && *dep == 0) else {
+    let Some(&(open, _, _)) = d
+        .iter()
+        .find(|(i, c, dep)| *i >= from && *c == '(' && *dep == 0)
+    else {
         return SigInfo {
             params: Vec::new(),
             returns: None,
@@ -472,6 +482,20 @@ mod tests {
             ]
         );
         assert_eq!(s.returns.as_deref(), Some("Result<IndexReport>"));
+        let s = parse(
+            "pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> CmdResult<T>",
+        );
+        assert_eq!(
+            names(&s),
+            vec![(
+                "f",
+                Some("impl FnOnce() -> anyhow::Result<T> + Send + 'static"),
+                None
+            )]
+        );
+        assert_eq!(s.returns.as_deref(), Some("CmdResult<T>"));
+        let s = parse("pub(in crate::a) fn attach(app: &AppHandle) {");
+        assert_eq!(names(&s), vec![("app", Some("&AppHandle"), None)]);
         let s = parse("fn g<'a, T>(&mut self, x: x::Y<'a>) -> io::Result<()>\nwhere T: Clone {");
         assert_eq!(names(&s)[0].0, "&mut self");
         assert_eq!(s.returns.as_deref(), Some("io::Result<()>"));

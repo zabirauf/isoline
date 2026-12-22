@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget};
+use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget, StoryVia};
 use iso_core::{
     BlockKind, CallFact, Confidence, EdgeKind, ExitKind, FileId, FlowItem, FlowTarget,
     FlowTargetKind, FlowUnit, Language, SymbolFact, SymbolId, SymbolKind,
@@ -92,6 +92,8 @@ struct Call {
     rescue: bool,
     /// The last call into the repo: where the function hands over.
     last: bool,
+    /// Reached by its name across a process boundary.
+    via: Option<StoryVia>,
 }
 
 /// What the index knows of a callee: see `rank.rs`.
@@ -592,6 +594,7 @@ impl Teller<'_> {
                         confidence: c.confidence,
                         target,
                         external: c.external.clone(),
+                        via: c.via,
                         children,
                         more: nodes[n].more[*i],
                         recursive,
@@ -788,7 +791,10 @@ impl Walk<'_, '_> {
                     inner,
                     ..
                 } => {
-                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty();
+                    // `call("open_repo")`: a command sent by name, told as the handler it reaches.
+                    let (name, recv) = split_label(label);
+                    let sends = recv.is_none() && self.r.command_sent(name, *line).is_some();
+                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty() && !sends;
                     // A helper inside the unit is told where it is called.
                     if !local {
                         let label = label.replace(" .", ".");
@@ -797,6 +803,9 @@ impl Walk<'_, '_> {
                             .filter(|c| !self.chained(c));
                         match call {
                             Some(mut c) => {
+                                if sends && c.resolution == StoryResolution::Repo {
+                                    c.via = Some(StoryVia::Command);
+                                }
                                 // `(condition)` is not a call: the call decides a branch.
                                 c.nested = arg_of.as_deref().is_some_and(|a| !a.starts_with('('));
                                 c.rescue = self.rescue > 0;
@@ -807,7 +816,9 @@ impl Walk<'_, '_> {
                             None => self.body.hidden += 1,
                         }
                     }
-                    out.extend(self.items(inner, false));
+                    if !sends {
+                        out.extend(self.items(inner, false));
+                    }
                     // Conditions with calls come just before their block.
                     skipped = was;
                 }
@@ -930,6 +941,7 @@ impl Walk<'_, '_> {
                 nested: false,
                 rescue: false,
                 last: false,
+                via: None,
             })
         };
         let unknown = |ty| show(StoryResolution::Unknown, Confidence::Heuristic, None, ty);

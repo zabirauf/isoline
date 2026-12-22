@@ -10,8 +10,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use iso_core::cache::{DerivedKind, EXTRACTOR_VERSION};
 use iso_core::{
-    Confidence, EdgeKind, FileId, ImportFact, ImportKind, SymbolId, SymbolKind, TypeFact,
-    TypeFactKind,
+    CommandFact, Confidence, EdgeKind, FileId, ImportFact, ImportKind, SymbolId, SymbolKind,
+    TypeFact, TypeFactKind,
 };
 use iso_index::{EdgeRow, FileRow, ImportRow};
 use iso_resolve::{Resolution, Resolver as _, rust::RustResolver};
@@ -65,6 +65,8 @@ pub(crate) struct ExportTable<'a> {
     impls: parking_lot::RwLock<HashMap<String, Vec<Found>>>,
     rust: std::sync::OnceLock<Option<Arc<RustResolver>>>,
     rust_paths: parking_lot::RwLock<HashMap<(String, String), Option<RustModule>>>,
+    /// Command name to its one handler.
+    commands: parking_lot::RwLock<HashMap<String, Option<Found>>>,
 }
 
 type ExportRow = (
@@ -130,6 +132,8 @@ const REEXPORT_SQL: &str = "SELECT file_id, names_json, resolved_file_id FROM im
 struct OnlyTypes {
     #[serde(default)]
     types: Vec<TypeFact>,
+    #[serde(default)]
+    commands: Vec<CommandFact>,
 }
 
 impl<'a> ExportTable<'a> {
@@ -142,6 +146,7 @@ impl<'a> ExportTable<'a> {
             impls: Default::default(),
             rust: Default::default(),
             rust_paths: Default::default(),
+            commands: Default::default(),
         }
     }
 
@@ -299,9 +304,53 @@ impl<'a> ExportTable<'a> {
                 &row.content_hash,
                 EXTRACTOR_VERSION,
             )?;
-            let types = facts.unwrap_or_default().types;
-            Ok(Some(Names::new(&row.path, row.lang, &types, &imports)))
+            let facts = facts.unwrap_or_default();
+            Ok(Some(Names::new(
+                &row.path,
+                row.lang,
+                &facts.types,
+                &facts.commands,
+                &imports,
+            )))
         })
+    }
+
+    /// The function that handles the command `name`, when the repo has exactly one: a Rust
+    /// function of that name marked `#[tauri::command]`.
+    pub(crate) fn command(&self, name: &str) -> Option<Found> {
+        if let Some(f) = self.commands.read().get(name) {
+            return f.clone();
+        }
+        let named: Vec<Found> = self
+            .eng
+            .index
+            .read(|c| {
+                let mut st = c.prepare_cached(
+                    "SELECT s.id, s.file_id, s.qualified_name FROM symbols s \
+                     JOIN files f ON f.id = s.file_id \
+                     WHERE s.name = ?1 AND s.kind = 'function' AND f.lang = 'rust'",
+                )?;
+                let rows = st.query_map([name], |r| {
+                    Ok(Found {
+                        id: SymbolId::from_i64(r.get(0)?),
+                        kind: SymbolKind::Function,
+                        file: FileId::from_i64(r.get(1)?),
+                        name: r.get(2)?,
+                    })
+                })?;
+                Ok(rows.collect::<iso_index::rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap_or_default();
+        let mut handlers = named.into_iter().filter(|f| {
+            self.names(f.file)
+                .is_some_and(|n| n.commands.contains(&f.name))
+        });
+        let one = match (handlers.next(), handlers.next()) {
+            (Some(f), None) => Some(f),
+            _ => None,
+        };
+        self.commands.write().insert(name.to_string(), one.clone());
+        one
     }
 
     /// Rust methods named `Type.method`, in any file.
@@ -485,7 +534,36 @@ pub(crate) fn rebuild(eng: &Engine, targets: &[FileId], preload: bool) -> Result
             Ok(())
         })?;
     }
+    // Which files send commands: an index run asks on every change of a Rust file, and the
+    // edge table has no index by kind.
+    let had = eng.index.read(command_senders)?;
+    let mut now = had.clone();
+    for (fid, edges) in &results {
+        if edges.iter().any(|e| e.kind == EdgeKind::Command) {
+            now.insert(*fid);
+        } else {
+            now.remove(fid);
+        }
+    }
+    if now != had {
+        let mut ids: Vec<String> = now.iter().map(|f| f.as_i64().to_string()).collect();
+        ids.sort();
+        eng.index
+            .write(|tx| iso_index::meta_set(tx, COMMAND_SENDERS, &ids.join(",")))?;
+    }
     Ok(())
+}
+
+const COMMAND_SENDERS: &str = "command_senders";
+
+/// Files with a command edge (see [`EdgeKind::Command`]), as of the last edge build.
+pub(crate) fn command_senders(c: &iso_index::rusqlite::Connection) -> Result<HashSet<FileId>> {
+    let list = iso_index::meta_get(c, COMMAND_SENDERS)?.unwrap_or_default();
+    Ok(list
+        .split(',')
+        .filter_map(|id| id.parse().ok())
+        .map(FileId::from_i64)
+        .collect())
 }
 
 fn build_edges(scope: &FileScope, table: &ExportTable) -> Vec<EdgeRow> {
@@ -510,11 +588,32 @@ fn build_edges(scope: &FileScope, table: &ExportTable) -> Vec<EdgeRow> {
         }
     };
     let r = Resolver { scope, table };
+    // Commands sent by name: a link of its own kind to the handler, or the name alone while
+    // no single function handles it (the index run finds these again when a handler appears).
+    for c in scope.facts.commands.iter().filter(|c| !c.handler) {
+        let Some(from) = scope.caller(c.symbol.as_deref()) else {
+            continue;
+        };
+        let from = scope.symbol_id(from);
+        let to = table.command(&c.name).map(|f| f.id);
+        let name = to.is_none().then(|| format!("tauri\u{0}{}", c.name));
+        push(
+            from,
+            to,
+            name,
+            EdgeKind::Command,
+            Confidence::Heuristic,
+            c.line,
+        );
+    }
     for c in &scope.facts.calls {
         let Some(from) = scope.caller(c.caller.as_deref()) else {
             continue;
         };
         let from = scope.symbol_id(from);
+        if c.receiver.is_none() && r.command_sent(&c.name, c.line).is_some() {
+            continue;
+        }
         match r.resolve(
             c.caller.as_deref(),
             &c.name,

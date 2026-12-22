@@ -178,7 +178,7 @@ pub fn diff_symbols(before: &FileFacts, after: &FileFacts) -> Vec<SymbolChange> 
 
 /// A relative import against one side's file list (JS and TS conventions), for files that
 /// exist on that side only.
-fn relative_on_side(from: &str, spec: &str, files: &HashSet<String>) -> Option<String> {
+pub(crate) fn relative_on_side(from: &str, spec: &str, files: &HashSet<String>) -> Option<String> {
     if !spec.starts_with('.') {
         return None;
     }

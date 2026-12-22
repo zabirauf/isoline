@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describe as label, EMPTY_HISTORY, goBack, goForward, push, type Location } from "./history";
+import { describe as label, EMPTY_HISTORY, goBack, goForward, pageLocation, push, type Location } from "./history";
 import { DEFAULT_PREFS, detailForKey, loadPrefs, PREFS_KEY, savePrefs, type KeyValueStore } from "./prefs";
 
 const loc = (path: string, selection: string | null = null, scroll = 0): Location => ({ path, symbol: null, line: null, selection, scroll });
@@ -32,6 +32,30 @@ describe("location history", () => {
   it("titles a destination with the file and the selection", () => {
     expect(label(loc("src/agents/harness/lifecycle.ts", "startAgentRun"))).toBe("lifecycle.ts · startAgentRun");
     expect(label(loc("README.md"))).toBe("README.md");
+  });
+});
+
+describe("history across pages", () => {
+  it("returns from a file to the folder of the map it was opened from", () => {
+    const h = push(EMPTY_HISTORY, pageLocation({ kind: "map", path: "src/api" }));
+    expect(goBack(h, loc("src/api/a.ts"))!.to.page).toEqual({ kind: "map", path: "src/api" });
+  });
+
+  it("records a folder or a story once, and tells different ones apart", () => {
+    let h = push(EMPTY_HISTORY, pageLocation({ kind: "map", path: "src" }));
+    h = push(h, pageLocation({ kind: "map", path: "src" }));
+    expect(h.back).toHaveLength(1);
+    h = push(h, pageLocation({ kind: "map", path: "src/api" }));
+    h = push(h, pageLocation({ kind: "story", path: "src/a.ts", unit: "run" }));
+    h = push(h, pageLocation({ kind: "story", path: "src/a.ts", unit: "stop" }));
+    h = push(h, loc(""));
+    expect(h.back).toHaveLength(5);
+  });
+
+  it("titles each page", () => {
+    expect(label(pageLocation({ kind: "map", path: "" }))).toBe("the map");
+    expect(label(pageLocation({ kind: "map", path: "src" }))).toBe("the map of src");
+    expect(label(pageLocation({ kind: "story", path: "a.ts", unit: "run" }))).toBe("the story of run");
   });
 });
 

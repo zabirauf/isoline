@@ -142,6 +142,82 @@ async fn get_module_map(state: State<'_, AppState>) -> CmdResult<ModuleMap> {
 }
 
 #[tauri::command]
+async fn get_scope(state: State<'_, AppState>, path: String) -> CmdResult<ScopeView> {
+    let e = engine(&state)?;
+    blocking(move || e.scope(&path)).await
+}
+
+#[tauri::command]
+async fn get_scope_link(
+    state: State<'_, AppState>,
+    path: String,
+    from: String,
+    to: String,
+) -> CmdResult<Vec<LinkEvidence>> {
+    let e = engine(&state)?;
+    blocking(move || e.scope_link(&path, &from, &to)).await
+}
+
+#[tauri::command]
+async fn get_entry_points(
+    state: State<'_, AppState>,
+    path: String,
+    limit: Option<u32>,
+) -> CmdResult<Vec<EntryPoint>> {
+    let e = engine(&state)?;
+    blocking(move || e.entry_points(&path, limit.unwrap_or(12) as usize)).await
+}
+
+#[tauri::command]
+async fn get_story(
+    state: State<'_, AppState>,
+    path: String,
+    unit: String,
+    depth: Option<u32>,
+) -> CmdResult<Story> {
+    let e = engine(&state)?;
+    blocking(move || e.story(&path, &unit, depth.unwrap_or(2))).await
+}
+
+#[tauri::command]
+async fn find_paths(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    limit: Option<u32>,
+) -> CmdResult<PathSearch> {
+    let e = engine(&state)?;
+    blocking(move || e.find_paths(&from, &to, limit.unwrap_or(5) as usize)).await
+}
+
+#[tauri::command]
+async fn change_story(
+    state: State<'_, AppState>,
+    comparison: Comparison,
+) -> CmdResult<ChangeStory> {
+    let e = engine(&state)?;
+    blocking(move || e.change_story(&comparison)).await
+}
+
+#[tauri::command]
+async fn diagrams(state: State<'_, AppState>) -> CmdResult<Vec<Diagram>> {
+    let e = engine(&state)?;
+    blocking(move || e.diagrams()).await
+}
+
+#[tauri::command]
+async fn diagram_save(state: State<'_, AppState>, diagram: Diagram) -> CmdResult<Vec<Diagram>> {
+    let e = engine(&state)?;
+    blocking(move || e.save_diagram(diagram)).await
+}
+
+#[tauri::command]
+async fn diagram_delete(state: State<'_, AppState>, id: String) -> CmdResult<Vec<Diagram>> {
+    let e = engine(&state)?;
+    blocking(move || e.delete_diagram(&id)).await
+}
+
+#[tauri::command]
 async fn get_architecture(state: State<'_, AppState>) -> CmdResult<Option<Architecture>> {
     let e = engine(&state)?;
     blocking(move || e.architecture()).await
@@ -283,6 +359,15 @@ pub fn run() {
             get_impact,
             get_module_map,
             get_architecture,
+            get_scope,
+            get_scope_link,
+            get_entry_points,
+            get_story,
+            find_paths,
+            change_story,
+            diagrams,
+            diagram_save,
+            diagram_delete,
             get_tree_packed,
             search,
             get_jobs,

@@ -40,6 +40,9 @@
       {"from": "Alias", "name": "Widget", "type_position": true, "line": 6},
       {"from": "_private.Inner", "name": "Widget", "type_position": false, "line": 29},
       {"from": null, "name": "VERSION", "type_position": false, "line": 35}
+    ],
+    "types": [
+      {"kind": "extends", "owner": "_private.Inner", "ty": "Widget", "line": 29}
     ]
   }
 }

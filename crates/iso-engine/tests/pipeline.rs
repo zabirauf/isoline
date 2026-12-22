@@ -336,3 +336,31 @@ fn file_opens_during_a_full_index() {
         Some("number")
     );
 }
+
+/// A Rust type is often declared in one file and implemented in others. The methods in those
+/// other files are the file's content, so they get cards like any other method.
+#[test]
+fn methods_of_a_type_declared_in_another_file_get_cards() {
+    let src = tempfile::tempdir().unwrap();
+    let r = src.path();
+    write(
+        r,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(r, "src/lib.rs", "mod run;\n\npub struct Engine;\n");
+    write(
+        r,
+        "src/run.rs",
+        "use crate::Engine;\n\nimpl Engine {\n    pub fn run(&self) {\n        fn nested() {}\n        nested();\n        self.step();\n    }\n    fn step(&self) {}\n}\n\nfn free() {}\n",
+    );
+    let data = tempfile::tempdir().unwrap();
+    let e = open(r, data.path());
+    e.index().unwrap();
+    let v = e.file_view("src/run.rs").unwrap();
+    let names: Vec<&str> = v.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Engine.run", "Engine.step", "free"]);
+    let run = &v.functions[0];
+    assert_eq!(run.calls, ["Engine.step"]);
+    assert_eq!(run.level, 1);
+}

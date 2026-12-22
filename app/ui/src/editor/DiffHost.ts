@@ -11,6 +11,11 @@ export interface DiffHostOptions {
   ariaLabel: string;
   /** Collapse unchanged stretches to a few lines of context. */
   changesOnly: boolean;
+  /** Grow with the content instead of scrolling: the page around the editor scrolls. The
+   *  container's height is the caller's to set, from `onHeight`. */
+  fit?: boolean;
+  /** One column. For a file with one side only, where two would leave half the width empty. */
+  inline?: boolean;
 }
 
 let seq = 0;
@@ -38,9 +43,11 @@ export class DiffHost {
       fontSize: 12,
       lineHeight: 19,
       fontLigatures: false,
-      renderSideBySide: true,
+      // Nothing scrolls sideways when the page is as tall as the diff: its scrollbar is far below.
+      diffWordWrap: opts.fit ? "on" : "off",
+      renderSideBySide: !opts.inline,
       useInlineViewWhenSpaceIsLimited: true,
-      renderSideBySideInlineBreakpoint: 760,
+      renderSideBySideInlineBreakpoint: opts.fit ? 880 : 760,
       renderIndicators: true,
       renderMarginRevertIcon: false,
       enableSplitViewResizing: true,
@@ -52,7 +59,7 @@ export class DiffHost {
       minimap: { enabled: false },
       scrollBeyondLastLine: false,
       renderLineHighlight: "none",
-      renderOverviewRuler: true,
+      renderOverviewRuler: !opts.fit,
       overviewRulerBorder: false,
       occurrencesHighlight: "off",
       selectionHighlight: false,
@@ -67,7 +74,7 @@ export class DiffHost {
       fixedOverflowWidgets: true,
       padding: { top: 6, bottom: 6 },
       unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: false },
-      scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10, useShadows: false },
+      scrollbar: opts.fit ? { vertical: "hidden", verticalScrollbarSize: 0, horizontalScrollbarSize: 10, useShadows: false, alwaysConsumeMouseWheel: false } : { verticalScrollbarSize: 10, horizontalScrollbarSize: 10, useShadows: false },
     });
     this.editor.setModel({ original: this.original, modified: this.modified });
     this.deco = { o: this.editor.getOriginalEditor().createDecorationsCollection(), m: this.editor.getModifiedEditor().createDecorationsCollection() };
@@ -86,6 +93,35 @@ export class DiffHost {
     other.clear();
     mine.set([{ range: new monaco.Range(start, 1, end, 1), options: { isWholeLine: true, className: "mx-sym-range", linesDecorationsClassName: "mx-sym-bar" } }]);
     ed.revealLinesNearTop(start, end > start + 40 ? start + 40 : end, monaco.editor.ScrollType.Smooth);
+  }
+
+  /** The height that shows everything, now and after each change of it. */
+  onHeight(f: (px: number) => void): () => void {
+    const o = this.editor.getOriginalEditor();
+    const m = this.editor.getModifiedEditor();
+    // In one column only the modified editor shows lines; the other has a height of its own.
+    const two = () => !!this.editor.getContainerDomNode().querySelector(".monaco-diff-editor.side-by-side");
+    let frame = 0;
+    const tell = () => {
+      f(two() ? Math.max(o.getContentHeight(), m.getContentHeight()) : m.getContentHeight());
+      // Text that moved up while the box was too small goes back once it fits.
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => [o, m].forEach((e) => e.setScrollTop(0)));
+    };
+    const subs = [o.onDidContentSizeChange(tell), m.onDidContentSizeChange(tell)];
+    tell();
+    return () => {
+      cancelAnimationFrame(frame);
+      subs.forEach((d) => d.dispose());
+    };
+  }
+
+  /** Where a symbol's lines sit in the content, in pixels from the top; where its first change is
+   *  when that is far below its first line. */
+  topOf(side: "base" | "head", start: number, end: number): number {
+    const at = (this.editor.getLineChanges() ?? []).map((c) => (side === "base" ? c.originalStartLineNumber : c.modifiedStartLineNumber)).find((l) => l >= start && l <= end);
+    const line = at !== undefined && at > start + 20 ? at - 3 : start;
+    return (side === "base" ? this.editor.getOriginalEditor() : this.editor.getModifiedEditor()).getTopForLineNumber(line);
   }
 
   /** Changed stretches, for "n changes" and next/previous. */

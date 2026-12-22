@@ -46,6 +46,7 @@ export interface FunctionCardProps {
   /** Hovering a relation count previews it in the map. */
   onPreview(name: string | null): void;
   onOpenFile(path: string, line?: number | null): void;
+  onOpenStory(path: string, unit: string): void;
 }
 
 const isCmd = (e: React.MouseEvent | React.KeyboardEvent) => e.metaKey || e.ctrlKey;
@@ -248,9 +249,16 @@ function FunctionCardImpl(p: FunctionCardProps) {
           )}
         </dl>
       )}
-      <button type="button" className="iso-btn-reveal" aria-expanded={p.codeOpen} onClick={() => p.onToggleCode(card.name)}>
-        {p.codeOpen ? "Hide code" : "Show code"} · {plural(nLines, "line")}
-      </button>
+      <div className="card-actions">
+        <button type="button" className="iso-btn-reveal" aria-expanded={p.codeOpen} onClick={() => p.onToggleCode(card.name)}>
+          {p.codeOpen ? "Hide code" : "Show code"} · {plural(nLines, "line")}
+        </button>
+        {card.unit && (
+          <button type="button" className="iso-btn-reveal" onClick={() => p.onOpenStory(p.path, card.unit!)} title="What happens when this runs, across files">
+            Follow calls ›
+          </button>
+        )}
+      </div>
       {p.codeOpen && <CodeView path={p.path} start={card.start} end={card.end} fit context={p.codeContext} stepLine={p.stepLine} stepNonce={p.stepNonce} ariaLabel={`Code of ${card.name}, lines ${card.start} to ${card.end}`} />}
     </article>
   );

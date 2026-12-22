@@ -32,7 +32,14 @@ import { CompareView, type CompareRequest } from "./compare/CompareView";
 import { PeekProvider, usePeek } from "./components/Peek";
 import { Workbench, type WorkbenchLocation } from "./file/Workbench";
 import { PlainFile } from "./file/PlainFile";
-import { describe, EMPTY_HISTORY, goBack as historyBack, goForward as historyForward, push, type History, type Location } from "./lib/history";
+import { describe, EMPTY_HISTORY, goBack as historyBack, goForward as historyForward, pageLocation, push, samePage, type History, type Location, type Page } from "./lib/history";
+import { ArchitecturePanel } from "./components/ArchitecturePanel";
+import { MapPage } from "./map/MapPage";
+import { StoryPage } from "./story/StoryPage";
+import { PathPage } from "./story/PathPage";
+import type { Diagram } from "./ipc/bindings/Diagram";
+
+const MAP_ROOT: Page = { kind: "map", path: "" };
 
 interface OpenFile {
   path: string;
@@ -108,6 +115,14 @@ function Shell() {
   const [architecture, setArchitecture] = useState<Architecture | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
   const [file, setFile] = useState<OpenFile | null>(null);
+  // What the main area shows. `file` stays set behind other pages, so the tree keeps its place.
+  const [page, setPageState] = useState<Page>(MAP_ROOT);
+  const pageRef = useRef(page);
+  const setPage = useCallback((p: Page) => {
+    pageRef.current = p;
+    setPageState(p);
+  }, []);
+  const [diagrams, setDiagrams] = useState<Diagram[]>([]);
   const [view, setView] = useState<FileView | null>(null);
   const [viewError, setViewError] = useState<string | null>(null);
   const [history, setHistory] = useState<History>(EMPTY_HISTORY);
@@ -139,7 +154,12 @@ function Shell() {
   const [mode, setMode] = useState<"tauri" | "mock" | "http" | null>(null);
   const [git, setGit] = useState<GitStatus | null>(null);
   const [compareReq, setCompareReq] = useState<CompareRequest | null>(null);
-  const [compareOn, setCompareOn] = useState(false);
+  const [compareOn, setCompareOnState] = useState(false);
+  const compareRef = useRef(false);
+  const setCompareOn = useCallback((on: boolean) => {
+    compareRef.current = on;
+    setCompareOnState(on);
+  }, []);
   const fileRef = useRef<OpenFile | null>(null);
   fileRef.current = file;
   const repoRef = useRef<RepoSummary | null>(null);
@@ -157,6 +177,7 @@ function Shell() {
       if (open && t.children.length > 0 && !treeHas(t, open)) {
         setFile(null);
         setView(null);
+        if (pageRef.current.kind === "file") setPage(MAP_ROOT);
       }
     });
   }, []);
@@ -264,6 +285,7 @@ function Shell() {
           .catch(() => {
             setFile(null);
             setView(null);
+            if (pageRef.current.kind === "file") setPage(MAP_ROOT);
           });
       }
     },
@@ -271,6 +293,7 @@ function Shell() {
   );
 
   const openCompare = useCallback((base: string | null, head: string | null) => {
+    pushHereRef.current();
     peek.close();
     setCompareReq((r) => ({ base, head, nonce: (r?.nonce ?? 0) + 1 }));
     setCompareOn(true);
@@ -290,6 +313,8 @@ function Shell() {
         setRepo(r);
         setFile(null);
         setView(null);
+        setPage(MAP_ROOT);
+        setDiagrams([]);
         setHistory(EMPTY_HISTORY);
         invalidate();
         refreshRepoData();
@@ -311,6 +336,9 @@ function Shell() {
 
   /** Where the reader is now, as a history entry. */
   const here = useCallback((): Location | null => {
+    if (!repoRef.current) return null;
+    if (compareRef.current) return pageLocation({ kind: "compare" });
+    if (pageRef.current.kind !== "file") return pageLocation(pageRef.current as Exclude<Page, { kind: "file" }>);
     const f = fileRef.current;
     if (!f) return null;
     const l = locationOf.current?.() ?? { selection: null, scroll: 0 };
@@ -322,16 +350,36 @@ function Shell() {
     if (h) setHistory((x) => push(x, h));
   }, [here]);
 
+  const pushHereRef = useRef(pushHere);
+  pushHereRef.current = pushHere;
+
   /** Every file open and every go to definition records where the reader was. */
   const openFile = useCallback(
     (path: string, opts?: { line?: number | null; symbol?: string | null }) => {
       pushHere();
       peek.close();
       setCompareOn(false);
+      setPage({ kind: "file" });
       setFile((cur) => ({ path, symbol: opts?.symbol ?? null, line: opts?.line ?? null, nonce: (cur?.nonce ?? 0) + 1 }));
     },
     [pushHere, peek],
   );
+
+  /** Every page change records where the reader was, like opening a file does. */
+  const goTo = useCallback(
+    (p: Page) => {
+      if (!compareRef.current && samePage(pageRef.current, p)) return;
+      pushHere();
+      peek.close();
+      setCompareOn(p.kind === "compare");
+      if (p.kind !== "compare") setPage(p);
+    },
+    [pushHere, peek],
+  );
+  const openMap = useCallback((path: string) => goTo({ kind: "map", path }), [goTo]);
+  const openStory = useCallback((path: string, unit: string) => goTo({ kind: "story", path, unit }), [goTo]);
+  const openPaths = useCallback((from: string, to: string) => goTo({ kind: "paths", from, to }), [goTo]);
+  const goBackOrMap = useRef<() => void>(() => {});
 
   // A stable callback for the sidebar, so index progress (many events a second) does not
   // re-render a 100k-file tree.
@@ -347,11 +395,18 @@ function Shell() {
       if (!r) return;
       setHistory(r.history);
       peek.close();
-      setCompareOn(false);
+      setCompareOn(r.to.page?.kind === "compare");
+      if (r.to.page) {
+        if (r.to.page.kind !== "compare") setPage(r.to.page);
+        return;
+      }
+      setPage({ kind: "file" });
       setFile((f) => ({ path: r.to.path, symbol: null, line: null, nonce: (f?.nonce ?? 0) + 1, restore: { selection: r.to.selection, scroll: r.to.scroll } }));
     },
     [history, here, peek],
   );
+
+  goBackOrMap.current = () => (history.back.length ? travel("back") : goTo(MAP_ROOT));
 
   // ⌘[ and ⌘] (Ctrl elsewhere), the mouse's back and forward buttons, ⌘O to open a repo.
   useEffect(() => {
@@ -405,7 +460,7 @@ function Shell() {
 
   const showView = view && file && view.path === file.path ? view : null;
   const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
-  const aiRuns = useAiRuns({ status: ai, view: compareOn ? null : showView, repoRoot: repo?.root ?? null, auto: prefs.aiAuto });
+  const aiRuns = useAiRuns({ status: ai, view: compareOn || page.kind !== "file" ? null : showView, repoRoot: repo?.root ?? null, auto: prefs.aiAuto });
   // An architecture or repo run renames modules and writes the overview: reload both.
   const jobDone = aiRuns.job?.finished && (aiRuns.job.scope === "architecture" || aiRuns.job.scope === "repo") ? aiRuns.job.jobId : null;
   useEffect(() => {
@@ -417,6 +472,8 @@ function Shell() {
   const clearModFocus = useCallback(() => setModFocus(null), []);
   const focusModule = useMemo(() => moduleMap?.modules.find((m) => m.id === modFocus) ?? null, [moduleMap, modFocus]);
   const moduleNames = useMemo(() => new Map((moduleMap?.modules ?? []).map((m) => [m.id, m.name])), [moduleMap]);
+  const modulesById = useMemo(() => new Map((moduleMap?.modules ?? []).map((m) => [m.id, m])), [moduleMap]);
+  const onFile = !compareOn && page.kind === "file";
   const indexing = !!progress && progress.phase !== "done";
   const justIndexed = !!progress && progress.phase === "done";
   const jobsRunning = !!jobs && !!repo && jobs.running > 0;
@@ -432,10 +489,7 @@ function Shell() {
           <button
             type="button"
             className="wordmark"
-            onClick={() => {
-              setFile(null);
-              setCompareOn(false);
-            }}
+            onClick={() => goTo(MAP_ROOT)}
             disabled={!repo}
           >
             Isoline
@@ -450,11 +504,8 @@ function Shell() {
             items={[
               {
                 kind: "action",
-                label: "Repo overview",
-                onSelect: () => {
-                  setFile(null);
-                  setCompareOn(false);
-                },
+                label: "Languages and modules",
+                onSelect: () => goTo({ kind: "about" }),
               },
               { kind: "action", label: "Open repo…", hint: "⌘O", onSelect: () => void pickRepo() },
               ...(recent.filter((r) => r !== repo.root).length ? [{ kind: "sep" as const }, { kind: "label" as const, label: "Recent repos" }] : []),
@@ -468,19 +519,39 @@ function Shell() {
             Files
           </button>
         )}
+        {repo && (
+          <button type="button" className="iso-btn" aria-pressed={!compareOn && page.kind === "map"} onClick={() => openMap("")} title="What is in this repo and where to start">
+            Map
+          </button>
+        )}
         {repo && git?.isRepo && (
           <button
             type="button"
             className="iso-btn"
             aria-pressed={compareOn}
             onClick={() => {
-              if (compareOn) setCompareOn(false);
-              else if (compareReq) setCompareOn(true);
+              if (compareOn) goBackOrMap.current();
+              else if (compareReq) goTo({ kind: "compare" });
               else openCompare(null, null);
             }}
           >
             Compare
           </button>
+        )}
+        {repo && (
+          <Menu
+            className="diagrams-menu"
+            label="Diagrams"
+            ariaLabel="Diagrams"
+            align="left"
+            onOpen={() => void api.diagrams().then(setDiagrams).catch(() => setDiagrams([]))}
+            items={[
+              { kind: "action", label: "Find a path between two places…", onSelect: () => openPaths(file && page.kind === "file" ? file.path : "", "") },
+              { kind: "sep" },
+              { kind: "label", label: diagrams.length ? "Saved" : "No saved diagrams. Open a function and choose Follow calls to draw one." },
+              ...diagrams.map((d) => ({ kind: "action" as const, label: d.title, onSelect: () => goTo({ kind: "story", path: d.path, unit: d.unit, diagram: d }) })),
+            ]}
+          />
         )}
         {history.back.length > 0 && (
           <button type="button" className="iso-btn quiet" onClick={() => travel("back")} aria-label={`Back to ${describe(history.back[history.back.length - 1])}`} title={`Back to ${describe(history.back[history.back.length - 1])} (⌘[)`}>
@@ -533,7 +604,7 @@ function Shell() {
             </span>
           )}
         </div>
-        {repo && <AiPanel status={ai} setStatus={setAi} filePath={file?.path ?? null} job={aiRuns.job} onRun={aiRuns.run} openSignal={aiOpen} />}
+        {repo && <AiPanel status={ai} setStatus={setAi} filePath={onFile ? (file?.path ?? null) : null} job={aiRuns.job} onRun={aiRuns.run} openSignal={aiOpen} />}
         <button type="button" className="iso-btn quiet" aria-pressed={prefs.termOpen} onClick={() => toggleTerminal(false)} title={`Terminal (${navigator.platform.includes("Mac") ? "⌃`" : "Ctrl+`"})`}>
           Terminal
         </button>
@@ -565,7 +636,7 @@ function Shell() {
       </header>
       <div className={`work dock-${prefs.termDock}`}>
         <div className={`body${repo && sidebar ? " with-side" : ""}`}>
-          {repo && sidebar && tree && <Sidebar key={repo.root} repo={repo.root} tree={tree} openPath={file?.path ?? null} onOpen={openFromTree} emptyText={progress?.phase === "done" ? "No files to show." : "Listing files…"} moduleNames={moduleNames} focusModule={focusModule} onClearFocus={clearModFocus} />}
+          {repo && sidebar && tree && <Sidebar key={repo.root} repo={repo.root} tree={tree} openPath={onFile ? (file?.path ?? null) : null} onOpen={openFromTree} emptyText={progress?.phase === "done" ? "No files to show." : "Listing files…"} moduleNames={moduleNames} focusModule={focusModule} onClearFocus={clearModFocus} />}
           <main className="content">
             {!repo && <StartScreen recent={recent} onOpen={(p) => void openRepo(p)} onPick={() => void pickRepo()} busy={busy} error={openError} />}
             {repo && compareReq && (
@@ -573,16 +644,30 @@ function Shell() {
                 <CompareView status={git} moduleMap={moduleMap} request={compareReq} onOpenFile={(p, line) => openFile(p, { line })} ai={ai} onOpenAi={() => setAiOpen((n) => n + 1)} />
               </div>
             )}
-            {repo && !compareOn && !file && <RepoOverview repo={repo} moduleMap={moduleMap} progress={indexing ? progress : null} onModuleRenamed={refreshRepoData} ai={{ arch: architecture, status: ai, job: aiRuns.job, onRun: aiRuns.run, onOpenAi: () => setAiOpen((n) => n + 1) }} sel={modFocus} setSel={setModFocus} />}
-            {repo && !compareOn && file && viewError && (
+            {repo && !compareOn && page.kind === "map" && (
+              <MapPage
+                repo={repo}
+                path={page.path}
+                onPath={openMap}
+                onOpenFile={openFile}
+                onOpenStory={openStory}
+                onFindPath={openPaths}
+                indexing={indexing ? progress : null}
+                overview={<ArchitecturePanel arch={architecture} modules={modulesById} ai={ai} job={aiRuns.job} onRun={aiRuns.run} onOpenAi={() => setAiOpen((n) => n + 1)} onSelect={(id) => openMap(modulesById.get(id)?.dir ?? "")} selected={null} />}
+              />
+            )}
+            {repo && !compareOn && page.kind === "story" && <StoryPage key={`${page.path}#${page.unit}#${page.diagram?.id ?? ""}`} start={page} onOpenFile={openFile} onOpenStory={openStory} onClose={() => goBackOrMap.current()} />}
+            {repo && !compareOn && page.kind === "paths" && <PathPage from={page.from} to={page.to} onChange={(from, to) => setPage({ kind: "paths", from, to })} onOpenFile={openFile} onOpenStory={openStory} onClose={() => goBackOrMap.current()} />}
+            {repo && !compareOn && page.kind === "about" && <RepoOverview repo={repo} moduleMap={moduleMap} progress={indexing ? progress : null} onModuleRenamed={refreshRepoData} ai={{ arch: architecture, status: ai, job: aiRuns.job, onRun: aiRuns.run, onOpenAi: () => setAiOpen((n) => n + 1) }} sel={modFocus} setSel={setModFocus} />}
+            {repo && onFile && file && viewError && (
               <div className="start">
                 <p className="err">
                   Could not open {file.path}: {viewError}
                 </p>
               </div>
             )}
-            {repo && !compareOn && file && !viewError && !showView && <div className="loading muted">Opening {file.path}…</div>}
-            {!compareOn && showView && showView.tier === "full" && (
+            {repo && onFile && file && !viewError && !showView && <div className="loading muted">Opening {file.path}…</div>}
+            {onFile && showView && showView.tier === "full" && (
               <Workbench
                 key={showView.path}
                 view={showView}
@@ -592,6 +677,7 @@ function Shell() {
                 restore={file?.restore ?? null}
                 restoreNonce={file?.restore ? file.nonce : 0}
                 onOpenFile={openFile}
+                onOpenStory={openStory}
                 onPushHistory={pushHere}
                 registerLocation={registerLocation}
                 onOpenAi={() => setAiOpen((n) => n + 1)}
@@ -599,7 +685,7 @@ function Shell() {
                 onSummarize={aiRuns.summarizeFile}
               />
             )}
-            {!compareOn && showView && showView.tier !== "full" && <PlainFile key={showView.path} view={showView} focusLine={file?.line} onOpenFile={openFile} ai={aiRuns.fileAi} onOpenAi={() => setAiOpen((n) => n + 1)} onSummarize={aiRuns.summarizeFile} />}
+            {onFile && showView && showView.tier !== "full" && <PlainFile key={showView.path} view={showView} focusLine={file?.line} onOpenFile={openFile} ai={aiRuns.fileAi} onOpenAi={() => setAiOpen((n) => n + 1)} onSummarize={aiRuns.summarizeFile} />}
           </main>
         </div>
         <TerminalPanel

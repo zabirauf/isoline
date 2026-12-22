@@ -73,7 +73,7 @@ fn collapse(s: &str) -> String {
 }
 
 /// Split at top-level commas.
-fn split_top(text: &str) -> Vec<String> {
+pub(crate) fn split_top(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut last = 0;
     for (i, c, d) in depths(text) {

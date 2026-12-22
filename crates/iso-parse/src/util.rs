@@ -220,3 +220,220 @@ pub fn with_stack_for<R: Send>(depth: usize, f: impl FnOnce() -> R + Send) -> R 
             .unwrap_or_else(|e| std::panic::resume_unwind(e))
     })
 }
+
+// ---- Type facts (see `iso_core::TypeFact`). ----
+
+/// Names in type positions that never lead to code of a repo.
+const PLAIN_TYPES: &[&str] = &[
+    "Any",
+    "Array",
+    "ArrayBuffer",
+    "Arc",
+    "AsyncGenerator",
+    "AsyncIterable",
+    "Awaitable",
+    "Awaited",
+    "Boolean",
+    "Box",
+    "Buffer",
+    "Bytes",
+    "BTreeMap",
+    "BTreeSet",
+    "Callable",
+    "Cell",
+    "Clone",
+    "Copy",
+    "Cow",
+    "Date",
+    "Debug",
+    "Default",
+    "Deserialize",
+    "Dict",
+    "Display",
+    "Drop",
+    "Duration",
+    "Eq",
+    "Err",
+    "Error",
+    "Exclude",
+    "Extract",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "From",
+    "Formatter",
+    "FromStr",
+    "Function",
+    "Future",
+    "Generator",
+    "Hash",
+    "HashMap",
+    "HashSet",
+    "Instant",
+    "Into",
+    "Iterable",
+    "Iterator",
+    "List",
+    "Literal",
+    "Map",
+    "Mutex",
+    "NonNullable",
+    "None",
+    "Number",
+    "Object",
+    "Ok",
+    "Omit",
+    "Option",
+    "Optional",
+    "Ord",
+    "OsStr",
+    "OsString",
+    "Partial",
+    "PartialEq",
+    "PartialOrd",
+    "Path",
+    "PathBuf",
+    "Pick",
+    "Promise",
+    "PromiseLike",
+    "Rc",
+    "Readonly",
+    "ReadonlyArray",
+    "ReadonlyMap",
+    "ReadonlySet",
+    "Record",
+    "RefCell",
+    "RegExp",
+    "Required",
+    "Result",
+    "RwLock",
+    "Send",
+    "Sequence",
+    "Serialize",
+    "Set",
+    "Sized",
+    "Some",
+    "String",
+    "Sync",
+    "Tuple",
+    "Type",
+    "Uint8Array",
+    "Union",
+    "Unpin",
+    "Vec",
+    "VecDeque",
+    "WeakMap",
+    "WeakSet",
+];
+
+/// The type text can name a type declared in a repo: it has a capitalized name that is not a
+/// standard one.
+pub fn names_a_type(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .any(|w| {
+            w.starts_with(|c: char| c.is_uppercase()) && w.len() > 1 && !PLAIN_TYPES.contains(&w)
+        })
+}
+
+/// Collects type facts while an extractor walks a file.
+#[derive(Default)]
+pub struct TypeFacts {
+    list: Vec<iso_core::TypeFact>,
+    /// Names given a type so far: binding one of them again without a type is recorded too.
+    typed: std::collections::HashSet<String>,
+}
+
+impl TypeFacts {
+    /// A variable. `ty` is a type, `=expression`, or `None` when nothing is known.
+    pub fn var(&mut self, owner: Option<String>, name: &str, ty: Option<String>, at: (u32, u32)) {
+        // `=require()` is an import and has its own fact.
+        let ty = ty
+            .filter(|t| t.starts_with('=') || names_a_type(t))
+            .filter(|t| !t.starts_with("=require()"));
+        if ty.is_none() && !self.typed.contains(name) {
+            return;
+        }
+        if ty.is_some() && !self.typed.contains(name) {
+            self.typed.insert(name.to_string());
+        }
+        self.list.push(iso_core::TypeFact {
+            kind: iso_core::TypeFactKind::Var,
+            owner,
+            name: name.to_string(),
+            ty: ty.unwrap_or_default(),
+            line: at.0,
+            end: at.1,
+        });
+    }
+
+    /// A field, a return type or a base type.
+    pub fn member(
+        &mut self,
+        kind: iso_core::TypeFactKind,
+        owner: &str,
+        name: &str,
+        ty: &str,
+        line: u32,
+    ) {
+        if !ty.is_empty() && !ty.starts_with('=') && !names_a_type(ty) {
+            return;
+        }
+        self.list.push(iso_core::TypeFact {
+            kind,
+            owner: Some(owner.to_string()),
+            name: name.to_string(),
+            ty: ty.to_string(),
+            line,
+            end: 0,
+        });
+    }
+
+    /// The type of a parameter or variable recorded last under `name`.
+    pub fn last_var(&self, name: &str) -> Option<&str> {
+        self.list
+            .iter()
+            .rev()
+            .find(|t| t.kind == iso_core::TypeFactKind::Var && t.name == name)
+            .map(|t| t.ty.as_str())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// The facts worth keeping: variables only when a call, or the type of a kept variable,
+    /// goes through them.
+    pub fn finish(self, calls: &[iso_core::CallFact]) -> Vec<iso_core::TypeFact> {
+        use iso_core::TypeFactKind::Var;
+        let mut used: std::collections::HashSet<&str> = calls
+            .iter()
+            .filter_map(|c| c.receiver.as_deref())
+            .map(head_name)
+            .collect();
+        let mut keep = vec![false; self.list.len()];
+        for (i, t) in self.list.iter().enumerate().rev() {
+            keep[i] = t.kind != Var || t.owner.is_none() || used.contains(t.name.as_str());
+            if keep[i]
+                && let Some(e) = t.ty.strip_prefix('=')
+            {
+                used.insert(head_name(e));
+            }
+        }
+        let mut keep = keep.into_iter();
+        let mut list = self.list;
+        list.retain(|_| keep.next().unwrap_or(false));
+        list
+    }
+}
+
+/// The variable an expression starts with: `a` in `(await a.b()).c`.
+fn head_name(e: &str) -> &str {
+    let mut e = e.trim_start_matches(['(', '&', '*', '!', ' ']);
+    for p in ["await ", "mut ", "new "] {
+        e = e
+            .strip_prefix(p)
+            .unwrap_or(e)
+            .trim_start_matches(['(', '&', '*', ' ']);
+    }
+    let end = e
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(e.len());
+    &e[..end]
+}

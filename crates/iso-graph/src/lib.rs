@@ -3,6 +3,8 @@
 //!
 //! Callers map their own ids (symbols, files, modules) to `0..n` and back.
 
+pub mod order;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A directed graph as adjacency lists. Duplicate edges are allowed and ignored by algorithms.

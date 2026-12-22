@@ -154,7 +154,7 @@ export function ModuleChanges({ result, info, review, selected, onSelect }: { re
         <div className="display-heading" id="bymod-h">
           By module
         </div>
-        <span className="caption">{selected ? "the file list shows the selected module; click it again for every file" : "click a module to list only its files"}</span>
+        <span className="caption">click a module to list its files</span>
       </div>
       <ul className="bymod">
         {result.modules.map((m) => {

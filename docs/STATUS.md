@@ -47,6 +47,13 @@ Then, also at the product owner's request:
   `crates/iso-engine/tests/git.rs`, and `crates/iso-git` (a pull request fetched through
   `refs/pull/N/head` from a local remote, with a stand-in `gh`).
 
+**Understanding first (2026-12-22, `docs/DESIGN.md`):** the folder map, stories, paths, saved
+diagrams and change chapters. On openclaw (64,228 files) through the browser UI: first map of a
+new process 0.26 to 0.35 s once `scope.bin` exists, a deeper folder 60 to 100 ms, a story about
+0.1 s. Without `scope.bin` the first map took up to 3.9 s. Resolved call edges went from 381,263 to
+405,768 with typed receivers, Rust paths without `use`, and names from `await import(…)`. Tests:
+`crates/iso-engine/tests/{scope,story,chapters}.rs`.
+
 ## Distribution
 
 - **Releases:** `.github/workflows/release.yml` builds the app and `iso-cli` for macOS,
@@ -95,3 +102,9 @@ These items from the plan:
   per-directory loading is the next step for larger repos.
 - Large-map frame times are measured in Chromium only.
 - Live Copilot mode has never run against Copilot.
+- The map, story, path and chapter views were checked in Chromium only, not in the desktop app's
+  webviews, and not with a screen reader.
+- Stories cannot follow calls to React `useCallback` constants, calls on interface-typed values
+  past the interface, or modules loaded through a wrapper such as `const load = () => import(…)`.
+- Data flow shows declared parameter and return types, not values traced through the code.
+- `app/ui/scripts/demo-video-git.mjs` still expects the old default Compare view.

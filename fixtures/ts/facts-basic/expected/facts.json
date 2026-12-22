@@ -188,7 +188,7 @@
     {
       "specifier": "./plugin.js",
       "kind": "dynamic",
-      "names": [],
+      "names": [{ "name": "*", "alias": "plugin", "type_only": false }],
       "type_only": false,
       "line": 43
     }

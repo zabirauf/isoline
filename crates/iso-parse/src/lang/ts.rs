@@ -11,13 +11,13 @@ use std::rc::Rc;
 
 use iso_core::{
     CallFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language, RefFact,
-    SymbolFact, SymbolKind, hash64,
+    SymbolFact, SymbolKind, TypeFactKind, hash64,
 };
 use tree_sitter::Node;
 
 use crate::Extractor;
 use crate::flow::js::{JsFlow, js_flow, string_value};
-use crate::util::short;
+use crate::util::{TypeFacts, clip, short};
 
 pub struct TsExtractor {
     pub lang: Language,
@@ -70,6 +70,7 @@ fn facts(jf: &'static JsFlow, src: &str, tree: &tree_sitter::Tree) -> FileFacts 
         export_names: Vec::new(),
         private_members: HashSet::new(),
         export_only: HashSet::new(),
+        types: TypeFacts::default(),
         depth: 0,
     };
     ex.collect_bindings(root);
@@ -109,6 +110,7 @@ fn facts(jf: &'static JsFlow, src: &str, tree: &tree_sitter::Tree) -> FileFacts 
             s.exported = true;
         }
     }
+    ex.facts.types = std::mem::take(&mut ex.types).finish(&ex.facts.calls);
     ex.facts
 }
 
@@ -170,6 +172,7 @@ struct Ex<'s> {
     /// Identifier nodes that only name an export (CommonJS `module.exports = { a }`); they
     /// mark the binding and are not references.
     export_only: HashSet<usize>,
+    types: TypeFacts,
     /// Current `visit` recursion depth (see [`crate::util::MAX_VISIT_DEPTH`]).
     depth: usize,
 }
@@ -541,6 +544,8 @@ impl<'s> Ex<'s> {
         let name = f.child_by_field_name("name");
         if let Some(p) = f.child_by_field_name("parameter") {
             self.shadow_pattern(p);
+            let at = (crate::util::line(f), crate::util::end_line(f));
+            self.bind(p, None, cx, at);
         }
         for c in children(f) {
             if Some(c) == name && f.kind() != "method_definition" {
@@ -555,8 +560,145 @@ impl<'s> Ex<'s> {
         self.shadow.truncate(mark);
     }
 
+    /// Type text of a `type_annotation` (or a bare type), whitespace collapsed.
+    fn type_text(&self, t: Node) -> String {
+        clip(self.text(t).trim_start_matches(':'), 160)
+    }
+
+    /// Type facts for the names a pattern binds. `ty` is the type of the whole value, or `=`
+    /// and an expression; a destructured name gets the type of that member.
+    fn bind(&mut self, pat: Node, ty: Option<String>, cx: &Cx, at: (u32, u32)) {
+        let owner = cx.callable.as_deref().map(str::to_string);
+        match pat.kind() {
+            "identifier" => self.types.var(owner, self.text(pat), ty, at),
+            "object_pattern" => {
+                for c in children(pat) {
+                    let (key, target) = match c.kind() {
+                        "shorthand_property_identifier_pattern" => (Some(c), c),
+                        "pair_pattern" => match c.child_by_field_name("value") {
+                            Some(v) => (c.child_by_field_name("key"), v),
+                            None => continue,
+                        },
+                        "object_assignment_pattern" => match c.child_by_field_name("left") {
+                            Some(l) => (Some(l), l),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let member = ty.as_deref().zip(key).map(|(t, k)| {
+                        let k = self.text(k);
+                        if t.starts_with('=') {
+                            format!("{t}.{k}")
+                        } else {
+                            format!("{t}[\"{k}\"]")
+                        }
+                    });
+                    if target.kind() == "shorthand_property_identifier_pattern" {
+                        let name = self.text(target);
+                        self.types.var(owner.clone(), name, member, at);
+                    } else {
+                        self.bind(target, member, cx, at);
+                    }
+                }
+            }
+            _ => {
+                let mut names = Vec::new();
+                self.pattern_names(pat, &mut |_: &mut Self, n| names.push(n));
+                for n in names {
+                    self.types.var(owner.clone(), n, None, at);
+                }
+            }
+        }
+    }
+
+    /// The type of an initializer: `Foo` for `new Foo()` and `x as Foo`, else `=` and the
+    /// expression.
+    fn value_type(&self, v: Node) -> Option<String> {
+        match v.kind() {
+            "new_expression" => {
+                let c = v.child_by_field_name("constructor")?;
+                return matches!(c.kind(), "identifier" | "member_expression")
+                    .then(|| clip(self.text(c), 160));
+            }
+            "as_expression" | "satisfies_expression" => {
+                let t = children(v).nth(1)?;
+                return Some(self.type_text(t)).filter(|t| t != "const");
+            }
+            _ => {}
+        }
+        let mut out = String::from("=");
+        self.simple(v, &mut out, 0)?;
+        (out.len() <= 160).then_some(out)
+    }
+
+    /// An expression of names, members and calls, without arguments.
+    fn simple(&self, e: Node, out: &mut String, depth: u32) -> Option<()> {
+        if depth > 10 {
+            return None;
+        }
+        match e.kind() {
+            "identifier" | "this" => out.push_str(self.text(e)),
+            "member_expression" => {
+                self.simple(e.child_by_field_name("object")?, out, depth + 1)?;
+                out.push('.');
+                out.push_str(self.text(e.child_by_field_name("property")?));
+            }
+            "call_expression" => {
+                self.simple(e.child_by_field_name("function")?, out, depth + 1)?;
+                out.push_str("()");
+            }
+            "await_expression" => {
+                self.simple(children(e).next()?, out, depth + 1)?;
+                out.push_str(".await");
+            }
+            "parenthesized_expression" | "non_null_expression" => {
+                self.simple(children(e).next()?, out, depth + 1)?
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn returns(&mut self, f: Node, qn: &str) {
+        if let Some(r) = f.child_by_field_name("return_type") {
+            let ty = self.type_text(r);
+            let ln = crate::util::line(r);
+            self.types.member(TypeFactKind::Returns, qn, "", &ty, ln);
+        }
+    }
+
+    /// Fields of an interface body or an object type.
+    fn type_members(&mut self, body: Node, qn: &str) {
+        for m in children(body).filter(|m| m.kind() == "property_signature") {
+            if let (Some(n), Some(t)) =
+                (m.child_by_field_name("name"), m.child_by_field_name("type"))
+            {
+                let (name, ty) = (self.text(n), self.type_text(t));
+                let ln = crate::util::line(m);
+                self.types.member(TypeFactKind::Field, qn, name, &ty, ln);
+            }
+        }
+    }
+
     fn parameters(&mut self, list: Node, cx: &Cx) {
+        let f = list.parent().unwrap_or(list);
+        let at = (crate::util::line(f), crate::util::end_line(f));
         for p in children(list) {
+            if let Some(pat) = p.child_by_field_name("pattern") {
+                let ty = p.child_by_field_name("type").map(|t| self.type_text(t));
+                if f.kind() == "method_definition"
+                    && children(p).any(|c| c.kind() == "accessibility_modifier")
+                    && let (Some(ty), Some((class, _))) =
+                        (&ty, cx.callable.as_deref().and_then(|q| q.rsplit_once('.')))
+                {
+                    let name = self.text(pat);
+                    self.types
+                        .member(TypeFactKind::Field, class, name, ty, at.0);
+                }
+                self.bind(pat, ty, cx, at);
+            } else {
+                self.bind(p, None, cx, at);
+            }
             match p.kind() {
                 "required_parameter" | "optional_parameter" => {
                     let pat = p.child_by_field_name("pattern");
@@ -586,6 +728,9 @@ impl<'s> Ex<'s> {
 
     fn declarator(&mut self, d: Node, cx: &Cx) {
         let name = d.child_by_field_name("name");
+        if let Some(n) = name {
+            self.variable_type(d, n, cx);
+        }
         for c in children(d) {
             if Some(c) == name {
                 if !cx.top {
@@ -595,6 +740,76 @@ impl<'s> Ex<'s> {
                 self.visit(c, &cx.nested());
             }
         }
+    }
+
+    /// `const api = { open, close: shut }` at top level: each member stands for a function
+    /// declared or imported elsewhere, or (with no type) one written in place.
+    fn object_members(&mut self, owner: &str, mut value: Node) {
+        while matches!(
+            value.kind(),
+            "as_expression" | "satisfies_expression" | "parenthesized_expression"
+        ) {
+            match children(value).next() {
+                Some(v) => value = v,
+                None => return,
+            }
+        }
+        if value.kind() != "object" {
+            return;
+        }
+        for p in children(value) {
+            let (key, target) = match p.kind() {
+                "shorthand_property_identifier" => (p, p),
+                "pair" => match (p.child_by_field_name("key"), p.child_by_field_name("value")) {
+                    (Some(k), Some(v)) if v.kind() == "identifier" => (k, v),
+                    (Some(k), Some(v))
+                        if matches!(
+                            v.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        ) =>
+                    {
+                        let key = self.text(k);
+                        let ln = crate::util::line(p);
+                        self.types.member(TypeFactKind::Field, owner, key, "", ln);
+                        continue;
+                    }
+                    _ => continue,
+                },
+                "method_definition" => {
+                    if let Some(k) = p.child_by_field_name("name") {
+                        let key = self.text(k);
+                        let ln = crate::util::line(p);
+                        self.types.member(TypeFactKind::Field, owner, key, "", ln);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let (key, target) = (self.text(key), self.text(target));
+            if target != "undefined" {
+                let ty = format!("={target}");
+                let ln = crate::util::line(p);
+                self.types.member(TypeFactKind::Field, owner, key, &ty, ln);
+            }
+        }
+    }
+
+    fn variable_type(&mut self, d: Node, name: Node, cx: &Cx) {
+        if cx.callable.is_none()
+            && name.kind() == "identifier"
+            && let Some(v) = d.child_by_field_name("value")
+        {
+            self.object_members(self.text(name), v);
+        }
+        let ty = match d.child_by_field_name("type") {
+            Some(t) => Some(self.type_text(t)),
+            None => d
+                .child_by_field_name("value")
+                .and_then(|v| self.value_type(v)),
+        };
+        let scope = d.parent().and_then(|p| p.parent()).unwrap_or(d);
+        let at = (crate::util::line(d), crate::util::end_line(scope));
+        self.bind(name, ty, cx, at);
     }
 
     fn declaration(&mut self, decl: Node, outer: Node, exported: bool, cx: &Cx) {
@@ -618,6 +833,7 @@ impl<'s> Ex<'s> {
                     Some(decl),
                     cx.container.as_ref(),
                 );
+                self.returns(decl, &qn);
                 self.function_inside(decl, &cx.inside(&qn, true));
             }
             "class_declaration" | "abstract_class_declaration" if cx.top => {
@@ -648,6 +864,16 @@ impl<'s> Ex<'s> {
                     None,
                     cx.container.as_ref(),
                 );
+                let members = match sk {
+                    SymbolKind::Interface => body,
+                    SymbolKind::Type => decl
+                        .child_by_field_name("value")
+                        .filter(|v| v.kind() == "object_type"),
+                    _ => None,
+                };
+                if let Some(b) = members {
+                    self.type_members(b, &qn);
+                }
                 let inner = if sk == SymbolKind::Enum {
                     cx.inside(&qn, false)
                 } else {
@@ -761,6 +987,7 @@ impl<'s> Ex<'s> {
                     Some(v),
                     cx.container.as_ref(),
                 );
+                self.returns(v, &qn);
                 if let Some(t) = d.child_by_field_name("type") {
                     self.visit(t, &cx.inside(&qn, false));
                 }
@@ -805,6 +1032,7 @@ impl<'s> Ex<'s> {
                     None,
                     cx.container.as_ref(),
                 );
+                self.variable_type(d, nn, cx);
                 let inner = cx.inside(&qn, false);
                 for c in children(d) {
                     if Some(c) != name {
@@ -843,6 +1071,9 @@ impl<'s> Ex<'s> {
             if Some(c) == name_node || Some(c) == body {
                 continue;
             }
+            if c.kind() == "class_heritage" {
+                self.extends(c, &qn);
+            }
             self.visit(c, &ccx);
         }
         let Some(body) = body else {
@@ -875,6 +1106,7 @@ impl<'s> Ex<'s> {
                         Some(m),
                         Some(&qn),
                     );
+                    self.returns(m, &mqn);
                     self.function_inside(m, &ccx.inside(&mqn, true));
                 }
                 "public_field_definition" | "field_definition" => {
@@ -902,6 +1134,7 @@ impl<'s> Ex<'s> {
                             Some(v),
                             Some(&qn),
                         );
+                        self.returns(v, &mqn);
                         for c in children(m) {
                             if c == v {
                                 self.function_inside(v, &ccx.inside(&mqn, true));
@@ -910,6 +1143,14 @@ impl<'s> Ex<'s> {
                             }
                         }
                     } else {
+                        let ty = match m.child_by_field_name("type") {
+                            Some(t) => Some(self.type_text(t)),
+                            None => value.and_then(|v| self.value_type(v)),
+                        };
+                        if let (Some(n), Some(ty)) = (fname, ty) {
+                            let (name, ln) = (self.text(n), crate::util::line(m));
+                            self.types.member(TypeFactKind::Field, &qn, name, &ty, ln);
+                        }
                         for c in children(m) {
                             if Some(c) != fname
                                 || fname.is_some_and(|f| f.kind() == "computed_property_name")
@@ -920,6 +1161,21 @@ impl<'s> Ex<'s> {
                     }
                 }
                 _ => self.visit(m, &ccx),
+            }
+        }
+    }
+
+    /// The base class: `extends Base` (TypeScript wraps it in a clause, JavaScript does not).
+    fn extends(&mut self, heritage: Node, qn: &str) {
+        for c in children(heritage) {
+            let base = match c.kind() {
+                "extends_clause" => c.child_by_field_name("value"),
+                "identifier" | "member_expression" => Some(c),
+                _ => None,
+            };
+            if let Some(b) = base {
+                let (ty, ln) = (clip(self.text(b), 160), crate::util::line(b));
+                self.types.member(TypeFactKind::Extends, qn, "", &ty, ln);
             }
         }
     }
@@ -1051,6 +1307,7 @@ impl<'s> Ex<'s> {
                         Some(c),
                         cx.container.as_ref(),
                     );
+                    self.returns(c, &qn);
                     self.function_inside(c, &cx.inside(&qn, true));
                 }
                 "class" if is_default && cx.top => {
@@ -1163,10 +1420,15 @@ impl<'s> Ex<'s> {
         if !is_new {
             if callee.kind() == "import" {
                 if let Some(spec) = self.literal_arg(n) {
+                    // Only an awaited import gives the module; without it the name is a promise.
+                    let names = n
+                        .parent()
+                        .filter(|p| p.kind() == "await_expression")
+                        .map_or_else(Vec::new, |p| self.module_names(p));
                     self.facts.imports.push(ImportFact {
                         specifier: spec.to_string(),
                         kind: ImportKind::Dynamic,
-                        names: Vec::new(),
+                        names,
                         type_only: false,
                         line: crate::util::line(n),
                     });
@@ -1178,7 +1440,7 @@ impl<'s> Ex<'s> {
                 && !self.shadow.contains(&"require")
                 && let Some(spec) = self.literal_arg(n)
             {
-                let names = self.require_names(n);
+                let names = self.module_names(n);
                 self.facts.imports.push(ImportFact {
                     specifier: spec.to_string(),
                     kind: ImportKind::Require,
@@ -1224,9 +1486,13 @@ impl<'s> Ex<'s> {
         });
     }
 
-    /// Names bound by `const { a, b: c } = require("x")` / `const x = require("x")`.
-    fn require_names(&self, call: Node) -> Vec<ImportedName> {
-        let Some(parent) = call.parent().filter(|p| p.kind() == "variable_declarator") else {
+    /// Names bound by `const { a, b: c } = require("x")` / `const x = await import("x")`:
+    /// `module` is the expression that gives the module.
+    fn module_names(&self, module: Node) -> Vec<ImportedName> {
+        let Some(parent) = module
+            .parent()
+            .filter(|p| p.kind() == "variable_declarator")
+        else {
             return Vec::new();
         };
         let Some(pat) = parent.child_by_field_name("name") else {

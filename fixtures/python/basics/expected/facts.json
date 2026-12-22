@@ -46,6 +46,11 @@
       {"from": "Circle.load", "name": "Optional", "type_position": true, "line": 41},
       {"from": "Circle.load", "name": "Model", "type_position": true, "line": 41},
       {"from": "helper", "name": "area", "type_position": false, "line": 47}
+    ],
+    "types": [
+      {"kind": "extends", "owner": "Circle", "ty": "Base", "line": 25},
+      {"kind": "returns", "owner": "Circle.grow", "ty": "Circle", "line": 33},
+      {"kind": "field", "owner": "Circle", "name": "radius", "ty": "=bump()", "line": 37}
     ]
   }
 }

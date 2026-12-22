@@ -37,7 +37,7 @@ code, .mono { font-family: var(--font-mono); }
 .wordmark.big { font-size: 34px; padding: 0; cursor: default; }
 .reponame { border: 0; background: none; padding: 2px 6px; border-radius: 6px; font: 600 14px var(--font-mono); cursor: pointer; color: var(--ink); }
 .reponame:hover { color: var(--accent); }
-.searchbox { position: relative; flex: 0 1 300px; min-width: 150px; }
+.searchbox { position: relative; flex: 1 1 170px; min-width: 150px; max-width: 300px; }
 .top-search { width: 100%; font-size: 13px; padding: 6px 10px; }
 .search-pop { position: absolute; left: 0; top: calc(100% + 6px); width: min(560px, 80vw); max-height: 60vh; overflow: auto; margin: 0; padding: 4px; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; z-index: 30; box-shadow: 0 8px 20px rgba(0, 0, 0, .12); }
 .search-pop li { display: grid; grid-template-columns: 74px auto 1fr; gap: 10px; align-items: baseline; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
@@ -201,6 +201,7 @@ code, .mono { font-family: var(--font-mono); }
 .iso-chip-type { opacity: .75; }
 .iso-chip.static { cursor: default; }
 .iso-btn-reveal { align-self: flex-start; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ext-callers { padding: 1px 7px; font-size: 11.5px; }
 .impact-list { flex-basis: 100%; list-style: none; margin: 4px 0 0; padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; background: var(--bg); border-radius: 6px; }
 details.misc { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 10px 14px; }

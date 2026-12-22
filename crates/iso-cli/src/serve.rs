@@ -220,6 +220,35 @@ fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
             serde_json::to_value(engine(st)?.impact(id, t)?)?
         }
         "get_module_map" => serde_json::to_value(engine(st)?.module_map()?)?,
+        "get_scope" => serde_json::to_value(engine(st)?.scope(&s(args, "path")?)?)?,
+        "get_scope_link" => serde_json::to_value(engine(st)?.scope_link(
+            &s(args, "path")?,
+            &s(args, "from")?,
+            &s(args, "to")?,
+        )?)?,
+        "get_entry_points" => serde_json::to_value(
+            engine(st)?.entry_points(&s(args, "path")?, u(args, "limit").unwrap_or(12) as usize)?,
+        )?,
+        "get_story" => serde_json::to_value(engine(st)?.story(
+            &s(args, "path")?,
+            &s(args, "unit")?,
+            u(args, "depth").unwrap_or(2),
+        )?)?,
+        "find_paths" => serde_json::to_value(engine(st)?.find_paths(
+            &s(args, "from")?,
+            &s(args, "to")?,
+            u(args, "limit").unwrap_or(5) as usize,
+        )?)?,
+        "change_story" => {
+            let c = serde_json::from_value(arg(args, "comparison").context("comparison")?.clone())?;
+            serde_json::to_value(engine(st)?.change_story(&c)?)?
+        }
+        "diagrams" => serde_json::to_value(engine(st)?.diagrams()?)?,
+        "diagram_save" => {
+            let d = serde_json::from_value(arg(args, "diagram").context("diagram")?.clone())?;
+            serde_json::to_value(engine(st)?.save_diagram(d)?)?
+        }
+        "diagram_delete" => serde_json::to_value(engine(st)?.delete_diagram(&s(args, "id")?)?)?,
         "get_tree_packed" => serde_json::to_value(engine(st)?.tree_packed()?)?,
         "get_architecture" => serde_json::to_value(engine(st)?.architecture()?)?,
         "search" => serde_json::to_value(

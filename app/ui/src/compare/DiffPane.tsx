@@ -11,7 +11,8 @@ import type { DiffHost } from "../editor/DiffHost";
 import { ChangeBadge, SymbolMark } from "./FileList";
 
 let hostModule: Promise<typeof import("../editor/DiffHost")> | null = null;
-const loadHost = () => (hostModule ??= import("../editor/DiffHost"));
+/** Monaco is large: it loads with the first diff. */
+export const loadHost = () => (hostModule ??= import("../editor/DiffHost"));
 
 export interface RevealRequest {
   path: string;

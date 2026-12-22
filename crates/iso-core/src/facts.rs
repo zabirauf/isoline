@@ -192,6 +192,45 @@ pub struct RefFact {
     pub line: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeFactKind {
+    /// A parameter or local variable. Only names that a call in the file goes through.
+    Var,
+    /// A field of a class, struct or interface.
+    Field,
+    /// What a function returns.
+    Returns,
+    /// A base class, or a trait the type implements.
+    Extends,
+}
+
+/// The type of a name, as written. Calls on a value (`self.index.read()`) are linked with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeFact {
+    pub kind: TypeFactKind,
+    /// Qualified name of the function (`Var`, `Returns`) or type (`Field`, `Extends`);
+    /// `None` at module top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Variable or field name; empty for `Returns` and `Extends`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// A type (`Arc<Engine>`), or `=` and an expression whose type it has (`=open()`, `=a.b`;
+    /// arguments are left out, `.await` and `?` are kept). Empty when a name that had a type
+    /// is bound again to something unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ty: String,
+    pub line: u32,
+    /// Last line where a `Var` is visible.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// Everything an extractor learns from one file. Order is source order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFacts {
@@ -200,6 +239,8 @@ pub struct FileFacts {
     pub calls: Vec<CallFact>,
     #[serde(default)]
     pub refs: Vec<RefFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<TypeFact>,
     /// Parse errors were present (the tree still exists).
     #[serde(default)]
     pub has_errors: bool,

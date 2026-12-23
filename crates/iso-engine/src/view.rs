@@ -929,15 +929,29 @@ impl Engine {
         if words.is_empty() {
             return Ok(Vec::new());
         }
+        // A method typed with its owner, `Engine.index` or `Engine::index`: the whole is looked
+        // for in the qualified name, and its last part must be the name itself.
+        let whole = q.trim().to_lowercase().replace("::", ".");
+        let mut asked: Vec<String> = words.iter().map(|w| w.replace("::", ".")).collect();
+        for w in asked.clone() {
+            let last = w.rsplit('.').next().unwrap_or_default();
+            if !w.contains('/') && last != w && !last.is_empty() && asked.len() < 6 {
+                asked.push(last.to_string());
+            }
+        }
         let symbols = self
             .index
-            .read(|c| iso_index::search_symbols(c, &words, SEARCH_CAP))?;
+            .read(|c| iso_index::search_symbols(c, &asked, SEARCH_CAP))?;
         let mut hits: Vec<SearchHit> = symbols
             .into_iter()
             .map(|s| {
                 let (name, path) = (s.name.to_lowercase(), s.path.to_lowercase());
                 let fit: f32 = words.iter().map(|w| name_fit(&s.name, &name, w)).sum();
-                let fit = fit / words.len() as f32;
+                let fit = if s.qualified_name.to_lowercase() == whole {
+                    4.5
+                } else {
+                    fit / words.len() as f32
+                };
                 // The words one after the other, as typed: `telegram dispatch` in
                 // `runTelegramDispatchTurn`.
                 let together = words.len() > 1 && name.contains(&words.concat());

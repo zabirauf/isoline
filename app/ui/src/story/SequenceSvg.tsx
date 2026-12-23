@@ -87,7 +87,7 @@ function RowG({ r, L, paint, lit, dim, busy, current }: { r: PlacedRow; L: SeqLa
     let at = x + monoW(text, size) + 7;
     const chipX = at;
     if (chip) at += monoW(chip, 10.5) + 18;
-    const marks = [r.match === "name" ? "likely" : "", r.call?.item.awaited && (r.k === "call" || r.k === "self") ? "await" : "", r.fails ? "ends here on error" : "", r.call?.item.recursive ? "calls itself again" : ""].filter(Boolean).join(" · ");
+    const marks = [r.match === "name" ? "likely" : "", r.call?.item.awaited && (r.k === "call" || r.k === "self") ? "await" : "", r.call?.item.via === "command" ? "sent as a command" : "", r.fails ? "ends here on error" : "", r.call?.item.recursive ? "calls itself again" : ""].filter(Boolean).join(" · ");
     const marksX = at;
     if (marks) at += marks.length * 5.7 + 8;
     const room = bodyFit(right - at, 11.5);

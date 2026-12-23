@@ -123,6 +123,7 @@ function CallInfo(p: InspectorProps & { s: Extract<Subject, { t: "call" }>; call
         </p>
       )}
       {t && matchOf(call) === "name" && <p className="st-doc muted">Called through an interface or a trait, so the code that runs can be any of its implementations.</p>}
+      {t && call.item.via === "command" && <p className="st-doc muted">Sent by name as a command to another process, not called directly. This is the one handler with that name.</p>}
       <div className="row-btns">
         {t && (
           <button type="button" className="iso-btn" onClick={() => p.onOpenFile(t.path, { line: t.start, symbol: t.name })}>

@@ -185,3 +185,37 @@ fn several_words_match_across_name_and_path() {
     );
     assert!(found(e, "use%a", SearchKind::Symbol).is_empty());
 }
+
+#[test]
+fn a_method_typed_with_its_owner_is_found() {
+    let r = engine(&[
+        (
+            "src/engine.rs",
+            "pub struct Engine;\nimpl Engine {\n    pub fn index(&self) {}\n    pub fn open() -> Engine { Engine }\n}\n"
+                .into(),
+        ),
+        (
+            "src/other.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn index(&self) {}\n}\npub fn index_all() {}\n"
+                .into(),
+        ),
+    ]);
+    for q in ["Engine.index", "Engine::index", "engine.index"] {
+        let hits = found(&r.e, q, SearchKind::Symbol);
+        assert_eq!(
+            hits.first().map(String::as_str),
+            Some("Engine.index src/engine.rs"),
+            "{q}: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.starts_with("Other.")),
+            "{q}: {hits:?}"
+        );
+    }
+    // The name alone still finds both.
+    let hits = found(&r.e, "index", SearchKind::Symbol);
+    assert!(
+        hits.iter().any(|h| h.starts_with("Other.index")),
+        "{hits:?}"
+    );
+}

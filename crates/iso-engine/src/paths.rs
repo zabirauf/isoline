@@ -140,12 +140,14 @@ impl Graph<'_> {
                 "SELECT e.to_symbol, e.line, e.confidence, f.path, s.qualified_name,
                         s.end_line - s.start_line + 1
                  FROM edges e JOIN symbols s ON s.id = e.to_symbol JOIN files f ON f.id = s.file_id
-                 WHERE e.from_symbol = ?1 AND e.kind = 'call' ORDER BY e.line, e.to_symbol"
+                 WHERE e.from_symbol = ?1 AND e.kind IN ('call', 'command')
+                 ORDER BY e.line, e.to_symbol"
             } else {
                 "SELECT e.from_symbol, e.line, e.confidence, f.path, s.qualified_name,
                         s.end_line - s.start_line + 1
                  FROM edges e JOIN symbols s ON s.id = e.from_symbol JOIN files f ON f.id = s.file_id
-                 WHERE e.to_symbol = ?1 AND e.kind = 'call' ORDER BY f.path, e.line, e.from_symbol"
+                 WHERE e.to_symbol = ?1 AND e.kind IN ('call', 'command')
+                 ORDER BY f.path, e.line, e.from_symbol"
             };
             let mut st = self.conn.prepare_cached(sql)?;
             let tests = self.tests;

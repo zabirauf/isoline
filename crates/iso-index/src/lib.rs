@@ -422,7 +422,12 @@ pub fn search_symbols(conn: &Connection, words: &[String], cap: usize) -> Result
         .map(|i| format!("s.name LIKE ?{i} ESCAPE '\\'"))
         .collect();
     let each: Vec<String> = (1..=n)
-        .map(|i| format!("(s.name LIKE ?{i} ESCAPE '\\' OR f.path LIKE ?{i} ESCAPE '\\')"))
+        .map(|i| {
+            format!(
+                "(s.name LIKE ?{i} ESCAPE '\\' OR s.qualified_name LIKE ?{i} ESCAPE '\\' \
+                 OR f.path LIKE ?{i} ESCAPE '\\')"
+            )
+        })
         .collect();
     let sql = format!(
         "SELECT s.name, s.qualified_name, s.kind, s.start_line, s.exported, f.path,

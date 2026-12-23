@@ -51,7 +51,7 @@ impl<'c> Weigher<'c> {
         }
         let mut st = self.conn.prepare_cached(
             "SELECT DISTINCT to_symbol FROM edges
-             WHERE from_symbol = ?1 AND kind = 'call' AND to_symbol IS NOT NULL",
+             WHERE from_symbol = ?1 AND kind IN ('call', 'command') AND to_symbol IS NOT NULL",
         )?;
         let v: Vec<SymbolId> = st
             .query_map([of.as_i64()], |r| r.get::<_, i64>(0))?

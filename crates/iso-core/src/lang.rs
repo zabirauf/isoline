@@ -41,7 +41,7 @@ pub enum Language {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// Cards, dependency map, call flow, summaries.
+    /// Cards, the file's neighbourhood, stories, summaries.
     Full,
     /// Outline from a grammar's tags query; file-level imports; no call flow.
     Outline,

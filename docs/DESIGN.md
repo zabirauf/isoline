@@ -44,6 +44,8 @@ study tests any visualization near 60k files.
 1. **A question first, not a map.** Every view answers one: what is in here, where does this start,
    what happens when this runs, how does A reach B, what does this change do.
 2. **One level at a time.** About 12 boxes; opening a box shows its parts. Never the whole graph.
+   Which 12 is a choice about what matters, not only about size, and the same goes for which
+   calls a story shows first.
 3. **One relation per view, named with a verb.** Links say *uses* or *calls*, and clicking one
    shows the lines that prove it.
 4. **Say what is hidden.** Tests, built-ins and unknown calls are counted where they were left out.
@@ -56,9 +58,16 @@ study tests any visualization near 60k files.
 
 ## The views
 
-**Map** (`get_scope`): the repo page. One folder as rows of boxes, users first. Each box has its
-size, what it is for, and the functions others use most. Links are quiet until a box is selected.
-Beside it, *Start here*: entry points, each opening its story.
+**Map** (`get_scope`): the repo page. One folder as rows of boxes, users first. A folder with
+more parts than fit gives its boxes to the parts that matter most: size, how much the other
+parts lean on it or it on them, and how much of what runs from the entry points passes through
+it. A file where a program starts always gets a box. The rest is a row of names under the map,
+most important first, and any of them can be drawn. Each box has its size and what it is for,
+with the file that sentence came from; a folder with no sentence of its own says what it holds
+or what others use most from it, never a child's description. Links are quiet until a box is
+selected. A link that is not a call or an import, such as the commands a UI sends to its
+backend, is drawn dotted and named. Beside the map, *Start here*: entry points, each opening
+its story; where a folder has none, the functions most used from outside it.
 
 **Story** (`get_story`): what happens when a function runs, followed across files. One model, three
 drawings: **sequence** (who calls whom, in order), **data flow** (what is passed and returned, and
@@ -67,9 +76,27 @@ folds, groups, hides, renames and annotates, saves the result, and copies it as 
 Saved diagrams keep the choices, not the picture, so they follow the code. These are *possible*
 calls read from the source, not a recording of a run, and the view says so.
 
-**Path** (`find_paths`): how A reaches B, shortest first, only the functions on the way.
+A story opens on the calls that matter. Each call gets a score from what the index knows: how
+much the callee reaches, how far away it lives, whether it is awaited or its result returned,
+whether it is the last hand-off, and, against it, being a small helper with many callers. A
+function shows its five to nine strongest calls in source order; the rest fold in place into a
+counted row that opens on a click, and *All* shows everything. Solid means the call was
+followed through an import or a declared type. Dashed means it goes through an interface or a
+trait. Dotted means the target is unknown.
 
-**File**: function cards, as before, with a link into the story of each function.
+**Path** (`find_paths`): how A reaches B, most telling first, only the functions on the way.
+Shortest first was wrong between folders: the shortest way is always a shared helper. Small
+helpers with many callers are passed through last, each path gets its own end, and a path out
+of a folder starts where the folder is entered. When there is no path the page says how far
+the search got from each side and lists the reached functions whose calls it could not follow,
+with their lines, so the reader knows where to look.
+
+**File**: function cards beside the file's neighbourhood. A card says who calls the function
+first, then its signature, then what it calls, and leads into the function's story, which is
+the one call drawing a function has. The neighbourhood says what the file is for (its own
+comment, never a model), who uses each thing in it (by folder, code before tests, each use
+opening its line), how its functions call each other, and what it depends on. Everything the
+page says about calls comes from the story engine, so the two cannot disagree.
 
 **Change** (`change_story`): a comparison or pull request as chapters. Files that belong together
 are together; what others depend on comes first; tests sit with what they test. Each chapter has a
@@ -78,5 +105,6 @@ small diagram, then its diffs, and a count of what has been read. The file list 
 ## Budgets
 
 Measured on openclaw (64k files) on a laptop: `get_scope` under 50 ms after the first call,
-`get_story` at depth 3 under 100 ms, `find_paths` under 300 ms, `change_story` under 100 ms after
+`get_story` at depth 3 under 100 ms (about 40 ms), `find_paths` under 300 ms (up to about
+150 ms, including the trail when nothing is found), `change_story` under 100 ms after
 the comparison. No view draws more than about 60 boxes; larger answers are grouped or folded.

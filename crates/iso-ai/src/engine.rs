@@ -423,6 +423,32 @@ pub struct ClusterReport {
     pub modules: Vec<ModuleSummary>,
 }
 
+/// The content hashes of the stored function summaries and file overviews.
+pub struct Stored {
+    leaf: HashSet<String>,
+    file: HashSet<String>,
+}
+
+impl Stored {
+    pub fn is_empty(&self) -> bool {
+        self.leaf.is_empty() && self.file.is_empty()
+    }
+
+    /// Functions with a summary, and whether the file has an overview.
+    pub fn of(&self, path: &str, lang: iso_core::Language, facts: &FileFacts) -> (u32, bool) {
+        let fns = facts
+            .symbols
+            .iter()
+            .filter(|s| s.kind.is_callable() && self.leaf.contains(&leaf::fn_key(s)))
+            .count() as u32;
+        let overview = !self.file.is_empty()
+            && self
+                .file
+                .contains(&leaf::overview_key_for(path, lang, facts));
+        (fns, overview)
+    }
+}
+
 /// Result of the repo pass.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RepoReport {
@@ -788,6 +814,15 @@ impl AiEngine {
     pub fn cached_summary(&self, sym: &SymbolFact) -> Option<Summary> {
         let model = self.settings.read().leaf_model.clone();
         self.cache.get_json(&leaf::fn_key(sym), &model, kind::LEAF)
+    }
+
+    /// Which answers are stored, for counting how much of a repo is described.
+    pub fn stored(&self) -> Stored {
+        let model = self.settings.read().leaf_model.clone();
+        Stored {
+            leaf: self.cache.hashes(&model, kind::LEAF),
+            file: self.cache.hashes(&model, kind::FILE),
+        }
     }
 
     /// Every cached answer for a file: summaries, type sentences and the overview.

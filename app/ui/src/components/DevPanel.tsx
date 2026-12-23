@@ -8,6 +8,7 @@ import type { RepoSummary } from "../ipc/bindings/RepoSummary";
 import { api, backend } from "../ipc/api";
 import { callStats, clearDevLog, devCalls, devEvents, devLogVersion, subscribeDevLog } from "../lib/devlog";
 import { fmtInt, fmtUsd } from "../lib/format";
+import { Icon } from "./Icon";
 import { Seg } from "./ui";
 import { TASK_TEXT } from "./SettingsDialog";
 
@@ -68,7 +69,7 @@ export function DevPanel({ onClose, ai, repo }: { onClose(): void; ai: AiStatus 
           {tall ? "Smaller" : "Taller"}
         </button>
         <button type="button" className="iso-btn quiet" onClick={onClose} aria-label="Close the developer panel">
-          ×
+          <Icon name="close" size={14} />
         </button>
       </div>
       <div className="dev-body">

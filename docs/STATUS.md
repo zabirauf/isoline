@@ -82,6 +82,19 @@ app 5 out of 10 for understanding.
   `scope.bin` exists; the first map after indexing is about 0.2 s slower than before because
   flows are computed first.
 
+**The interface, rebuilt (2026-12-23, `docs/DESIGN.md`, `docs/ux/progressive-disclosure.md`):** after the
+product owner found the app hard to dig into, hard to go back in, and unclear about AI.
+
+- **Three places** in the bar: Map, Flows and Changes. A trail with Back, Forward and a list of
+  visited places; Back restores level, selection, scroll, zoom and opened calls. One click goes into a
+  box. A guide of five steps runs once and can be started again.
+- **AI says what it is doing:** one status with coverage, the reason of a failure and where text
+  shows; stored descriptions appear on the map, in flows, in Connect and in chapters. New commands:
+  `ai_texts` and `ai_coverage`; `ai_job_done` carries `reason`. `iso-cli serve --ai mock|fail` runs
+  this without a model.
+- **No slower.** Chromium, 10 runs each, median before and after. This repo: first map 91 and 78 ms,
+  into a folder 42 and 39 ms, a flow 75 and 75 ms. openclaw: 257 and 256 ms, 56 and 47 ms, 90 and 84 ms.
+
 ## Distribution
 
 - **Releases:** `.github/workflows/release.yml` builds the app and `iso-cli` for macOS,
@@ -150,5 +163,9 @@ These items from the plan:
 - The story score was tuned on openclaw. Parts drawn on the map on request are remembered
   only until the app closes. The command link on the map was checked on this repo only.
 - Data flow shows declared parameter and return types, not values traced through the code.
-- `app/ui/scripts/demo-video-git.mjs` still expects the old default Compare view. The demo and
-  screenshot scripts were updated for the new file page but not rerun.
+- `app/ui/scripts/demo-video.mjs` and `demo-video-git.mjs` still drive the interface from before
+  2026-12-23 and do not run. `screenshots.mjs` was updated and passes. `screenshots-real.mjs`,
+  `map-perf.mjs` and `index-perf.mjs` were updated.
+- A flow does not follow a React component used in JSX: a component that only renders others has no
+  calls to draw. It is left out of the starting points, and when opened from its file the page offers
+  other functions of that file instead.

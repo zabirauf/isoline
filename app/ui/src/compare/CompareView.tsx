@@ -1,7 +1,7 @@
-// Compare: what changed between two revisions (or in a pull request). It opens as chapters to read
+// Changes: what is different between two revisions (or in a pull request). It opens as chapters to read
 // in order. Two more views of the same change: every file with its symbols and a side-by-side diff,
 // and an overview with the review, the modules and dependencies, and what unchanged files still call.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Comparison } from "../ipc/bindings/Comparison";
 import type { GitRefs } from "../ipc/bindings/GitRefs";
 import type { GitStatus } from "../ipc/bindings/GitStatus";
@@ -9,12 +9,14 @@ import type { ModuleMap } from "../ipc/bindings/ModuleMap";
 import type { PullRequest } from "../ipc/bindings/PullRequest";
 import { api, openExternal } from "../ipc/api";
 import { fmtAgo, fmtInt, fmtMs, plural } from "../lib/format";
+import { Icon } from "../components/Icon";
+import { Menu } from "../components/Menu";
 import { Seg } from "../components/ui";
 import type { ChangeStory } from "../ipc/bindings/ChangeStory";
 import { comparisonKey } from "../lib/chapters";
 import { ChaptersView } from "./ChaptersView";
 import { ImpactCallers } from "./ImpactCallers";
-import { defaultBase, defaultHead, refLabel, WORKTREE } from "../lib/refs";
+import { defaultBase, defaultHead, WORKTREE } from "../lib/refs";
 import { usePeek } from "../components/Peek";
 import { Splitter, initialSplit } from "../file/Splitter";
 import { PrPicker, RefPicker } from "./Pickers";
@@ -126,6 +128,7 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
   // The reader shows the working tree: offer "Open file" when the head side is what is on disk.
   const canOpen = !!result && (result.head.sha === WORKTREE || (!pr && head === status?.branch));
   const t = result?.totals;
+  const behind = !!result && threeDot && !!result.mergeBase && result.head.sha === result.mergeBase && result.base.sha !== result.mergeBase;
   const sameSide = !pr && base !== null && base === head;
 
   const chapters = () => {
@@ -156,11 +159,11 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
 
   return (
     <div className="compare-page">
-      <header className="top cmp-top">
+      <header className="cmp-top">
         <div className="cmp-title">
-          <h1>Compare</h1>
           {pr ? (
-            <div className="cmp-pr">
+            <h2 className="page-h cmp-ask">
+              What{" "}
               <a
                 className="link"
                 href={pr.url}
@@ -172,73 +175,73 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
                 }}
               >
                 #{pr.number}
-              </a>
-              <span className="cmp-pr-title">{pr.title}</span>
-              <span className="caption">
-                {pr.author} · <code>{pr.headRef}</code> into <code>{pr.baseRef}</code> · updated {fmtAgo(pr.updated)}
-              </span>
-              <button type="button" className="iso-btn quiet" onClick={() => setPr(null)}>
-                Back to branches
-              </button>
-            </div>
+              </a>{" "}
+              changes: {pr.title}
+            </h2>
           ) : (
-            <div className="cmp-refs">
-              <RefPicker role="Base" value={base} refs={refs} onPick={setBase} allowWorktree={false} />
-              <span className="cmp-arrow" aria-hidden="true">
-                ←
-              </span>
-              <RefPicker role="Head" value={head} refs={refs} onPick={setHead} allowWorktree />
-              <button
-                type="button"
-                className="iso-btn quiet"
-                disabled={!base || !head || head === WORKTREE}
-                title={head === WORKTREE ? "The working tree can only be the head side" : "Swap base and head"}
-                onClick={() => {
-                  setBase(head);
-                  setHead(base);
-                }}
-              >
-                Swap
-              </button>
-              <button
-                type="button"
-                className="iso-btn"
-                aria-pressed={threeDot}
-                onClick={() => setThreeDot(!threeDot)}
-                {...peek.bind(() => ({
-                  kind: "text",
-                  title: "From merge base",
-                  body: threeDot ? "On: only what the head side changed since it branched off the base, as a pull request shows it." : "Off: the two tips compared directly, so changes made on the base side since then show too, reversed.",
-                }))}
-              >
-                From merge base
-              </button>
-            </div>
+            <h2 className="page-h cmp-ask">
+              What changed in <RefPicker role="in" value={head} refs={refs} onPick={setHead} allowWorktree /> since <RefPicker role="from" value={base} refs={refs} onPick={setBase} allowWorktree={false} />
+            </h2>
+          )}
+          {!pr && (
+            <Menu
+              bare
+              align="left"
+              label={<Icon name="more" />}
+              ariaLabel="How the two sides are compared"
+              title="How the two sides are compared"
+              items={[
+                { kind: "radio", label: "Only what this side changed since they parted", checked: threeDot, onSelect: () => setThreeDot(true) },
+                { kind: "radio", label: "Every difference between the two", checked: !threeDot, onSelect: () => setThreeDot(false) },
+                ...(base && head && head !== WORKTREE
+                  ? [
+                      { kind: "sep" as const },
+                      {
+                        kind: "action" as const,
+                        icon: "swap" as const,
+                        label: "Swap the two sides",
+                        onSelect: () => {
+                          setBase(head);
+                          setHead(base);
+                        },
+                      },
+                    ]
+                  : []),
+              ]}
+            />
           )}
           <span className="cmp-spacer" />
+          {pr && (
+            <button type="button" className="iso-btn quiet" onClick={() => setPr(null)}>
+              Back to branches
+            </button>
+          )}
           <PrPicker value={pr} github={!!status?.github} onPick={setPr} />
         </div>
-        <div className="cmp-views">
+        {pr && (
+          <p className="caption">
+            By {pr.author}, <code>{pr.headRef}</code> into <code>{pr.baseRef}</code>, updated {fmtAgo(pr.updated)}
+          </p>
+        )}
+        <div className="cmp-views" hidden={!!result && !result.files.length && !loading}>
           {result && !error && result.files.length > 0 && (
             <Seg
               label="How to read the change"
               value={view}
               onChange={setView}
               options={[
-                ["chapters", "Chapters", "The change in reading order"],
-                ["files", "Files", "Every changed file and its symbols"],
-                ["overview", "Overview", "Review, modules, dependencies and commits"],
+                ["chapters", "Read in order", "Chapters: the core of the change first, what follows from it after"],
+                ["files", "All files", "Every changed file and its symbols"],
+                ["overview", "Impact", "What it touches: folder groups, dependencies, code that still calls what changed, a review"],
               ]}
             />
           )}
           <div className="file cmp-sum" aria-live="polite">
             {loading ? (
               <span className="cmp-loading">
-                Comparing {pr ? `#${pr.number}` : `${refLabel(base ?? "", refs)} and ${refLabel(head ?? "", refs)}`}…<span className="pbar indet"><span /></span>
+Reading the change…<span className="pbar indet"><span /></span>
               </span>
-            ) : error ? (
-              <span className="err">{error}</span>
-            ) : sameSide ? (
+            ) : error || (result && !result.files.length) ? null : sameSide ? (
               <span>Pick two different revisions.</span>
             ) : result && t ? (
               <Summary result={result} />
@@ -246,18 +249,48 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
           </div>
         </div>
       </header>
-      {result && !error && result.files.length === 0 && (
-        <div className="cmp-empty">
-          <div className="muted">
-            <p>No differences{result.mergeBase && threeDot ? " since the merge base" : ""}.</p>
-            {threeDot && result.mergeBase && result.head.sha === result.mergeBase && result.base.sha !== result.mergeBase && (
-              <p>
-                {result.head.label} is behind {result.base.label}: it has no commits of its own.{" "}
-                <button type="button" className="link-quiet" onClick={() => setThreeDot(false)}>
-                  Compare the two tips directly
-                </button>
-              </p>
+      {result && !error && result.files.length === 0 && !loading && (
+        <div className="mstate">
+          <h2>Nothing is different</h2>
+          {behind ? (
+            <p>
+              <b>{result.head.label}</b> has no commits of its own: it is behind <b>{result.base.label}</b>.
+            </p>
+          ) : (
+            <p>
+              <b>{result.head.label}</b> and <b>{result.base.label}</b> hold the same code.
+            </p>
+          )}
+          <p>Pick another branch, tag or commit above{status?.github ? ", or a pull request on the right" : ""}. The change is then put into chapters, so you read the core first.</p>
+          <div className="row-btns">
+            {behind && (
+              <button type="button" className="iso-btn" onClick={() => setThreeDot(false)}>
+                Compare the two directly
+              </button>
             )}
+            {(refs?.commits.length ?? 0) > 5 && (
+              <button
+                type="button"
+                className="iso-btn"
+                onClick={() => {
+                  setBase(refs!.commits[5].sha);
+                  setHead(status?.branch ?? refs!.commits[0].sha);
+                }}
+              >
+                Read the last 5 commits
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {error && (
+        <div className="mstate" role="alert">
+          <h2>The change could not be read</h2>
+          <p>{error}</p>
+          <div className="row-btns">
+            <button type="button" className="iso-btn" onClick={run}>
+              Try again
+            </button>
           </div>
         </div>
       )}
@@ -299,7 +332,7 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
                   {result.impact.length > 0 && (
                     <section className="panel impact-panel" aria-label="Still called">
                       <div className="cmp-ph">
-                        <div className="display-heading">Still called</div>
+                        <div className="panel-h">Still called</div>
                         <span className="caption">deleted or changed functions that unchanged files call</span>
                       </div>
                       <ul className="impact">
@@ -343,7 +376,7 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
                   {result.commits.length > 0 && (
                     <details className="panel commits-panel">
                       <summary>
-                        <span className="display-heading">Commits</span> <span className="caption">{plural(result.commits.length, "commit")}{result.commits.length >= 200 ? " (the newest 200)" : ""}</span>
+                        <span className="panel-h">Commits</span> <span className="caption">{plural(result.commits.length, "commit")}{result.commits.length >= 200 ? " (the newest 200)" : ""}</span>
                       </summary>
                       <ul className="commits">
                         {result.commits.map((c) => (
@@ -367,7 +400,7 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
             {view === "overview" ? (
               <div className="cg-pane" aria-label="Change graph">
                 <span className="caption">
-                  {plural(result.modules.length, "module")} changed · {plural(result.moduleEdges.length, "dependency", "dependencies")} changed · click a module to list its files
+                  {plural(result.modules.length, "folder group")} changed · {plural(result.moduleEdges.length, "dependency", "dependencies")} changed · click a group to list its files
                 </span>
                 <ChangeGraphView modules={result.modules} edges={result.moduleEdges} info={info} selected={moduleFilter} onSelect={showModule} />
                 <ChangeGraphLegend />
@@ -383,41 +416,15 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
   );
 }
 
+/** The size of the change. The rest is in the hover text and in the views. */
 function Summary({ result }: { result: Comparison }) {
   const t = result.totals;
-  const kinds = [t.added && `${fmtInt(t.added)} added`, t.modified && `${fmtInt(t.modified)} modified`, t.deleted && `${fmtInt(t.deleted)} deleted`, t.renamed && `${fmtInt(t.renamed)} renamed`].filter(Boolean);
-  const syms = [t.symbolsAdded && `${fmtInt(t.symbolsAdded)} added`, t.symbolsDeleted && `${fmtInt(t.symbolsDeleted)} deleted`, t.symbolsModified && `${fmtInt(t.symbolsModified)} modified`].filter(Boolean);
-  // Each fact is one unbreakable item, so a narrow window wraps between facts, never inside one.
-  const items: [string, ReactNode][] = [
-    [
-      "sides",
-      <>
-        <b>{result.base.label}</b> ← <b>{result.head.label}</b>
-      </>,
-    ],
-    ["mb", result.mergeBase ? <span className="muted">from merge base {result.mergeBase.slice(0, 7)}</span> : null],
-    [
-      "lines",
-      <>
-        <span className="c-add">+{fmtInt(t.additions)}</span> <span className="c-del">−{fmtInt(t.deletions)}</span>
-      </>,
-    ],
-    ["files", `${plural(t.files, "file")}${kinds.length ? ` (${kinds.join(", ")})` : ""}`],
-    ["syms", syms.length ? `symbols ${syms.join(", ")}` : null],
-    ["sigs", t.signaturesChanged ? `${plural(t.signaturesChanged, "signature")} changed` : null],
-    ["imps", t.importsAdded || t.importsDeleted ? `imports +${fmtInt(t.importsAdded)} −${fmtInt(t.importsDeleted)}` : null],
-    ["commits", result.commits.length ? plural(result.commits.length, "commit") : null],
-    ["ms", <span className="muted">{fmtMs(result.elapsedMs)}</span>],
-  ];
+  const kinds = [t.added && `${fmtInt(t.added)} added`, t.modified && `${fmtInt(t.modified)} changed`, t.deleted && `${fmtInt(t.deleted)} deleted`, t.renamed && `${fmtInt(t.renamed)} renamed`].filter(Boolean);
   return (
-    <>
-      {items
-        .filter(([, v]) => v !== null)
-        .map(([k, v]) => (
-          <span key={k} className="sum-item">
-            {v}
-          </span>
-        ))}
-    </>
+    <span title={`${kinds.join(", ")}. Compared in ${fmtMs(result.elapsedMs)}.`}>
+      {plural(t.files, "file")}, <span className="c-add">+{fmtInt(t.additions)}</span> <span className="c-del">−{fmtInt(t.deletions)}</span>
+      {result.commits.length > 0 && `, ${plural(result.commits.length, "commit")}`}
+      {t.signaturesChanged > 0 && `, ${plural(t.signaturesChanged, "function")} called differently`}
+    </span>
   );
 }

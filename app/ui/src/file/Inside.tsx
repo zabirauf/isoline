@@ -52,7 +52,7 @@ export function Inside({ cards, links, users, sel, hover, onSelect, onHover, onC
   const note = leftOut(pick, pick.links.length >= MIN_LINKS);
   const head = (
     <div className="nb-h">
-      <h2 id="nb-inside-h">Inside this file</h2>
+      <h3 id="nb-inside-h">Inside this file</h3>
       <span>{pick.links.length ? `${plural(pick.links.length, "call")} between ${plural(pick.nodes.length, "function")}` : "its functions do not call each other"}</span>
     </div>
   );

@@ -1,8 +1,8 @@
 // One function card. What a reader asks first comes first: what it is, then who calls it
 // (other files before this file, tests last, each with the line of the call), then its
 // signature, then what it calls. The calls are the ones its story shows, so the card and the
-// story agree; "What happens when this runs" opens that story.
-// Two levels: a row per function (list), or the whole card.
+// story agree; "See what happens when it runs" opens that story.
+// A row in the list until it is opened; then the whole card.
 import { memo } from "react";
 import type { FnCard } from "../ipc/bindings/FnCard";
 import type { SymbolUse } from "../ipc/bindings/SymbolUse";
@@ -10,7 +10,7 @@ import type { UseRef } from "../ipc/bindings/UseRef";
 import { outsideUses, type Rel, type SymInfo } from "../lib/cards";
 import type { CardState, Target } from "../lib/focus";
 import { basename, fmtInt, lineRange, plural } from "../lib/format";
-import type { Detail } from "../lib/prefs";
+import { Icon } from "../components/Icon";
 import { genericsOf, inlineText, layoutSig } from "../lib/sig";
 import { CodeView } from "../editor/CodeView";
 import type { CodeContext } from "../editor/EditorHost";
@@ -26,7 +26,8 @@ export interface FunctionCardProps {
   path: string;
   state: CardState;
   hidden: boolean;
-  detail: Detail;
+  /** The whole card, or one row of the list. */
+  open: boolean;
   codeOpen: boolean;
   syms: Map<string, SymInfo>;
   codeContext: CodeContext;
@@ -38,9 +39,6 @@ export interface FunctionCardProps {
   use: SymbolUse | undefined;
   importsOpen: boolean;
   allParams: boolean;
-  /** A line to mark in the open code (a call that was clicked). */
-  stepLine: number | null;
-  stepNonce: number;
   onToggleCode(name: string): void;
   onToggleImports(name: string): void;
   onMoreParams(name: string): void;
@@ -53,7 +51,7 @@ export interface FunctionCardProps {
   /** Hovering a relation previews it in the drawing. */
   onPreview(name: string | null): void;
   onOpenFile(path: string, line?: number | null): void;
-  onOpenStory(path: string, unit: string): void;
+  onOpenFlow(path: string, unit: string): void;
   /** Show every use of this function in the neighbourhood. */
   onShowUses(name: string): void;
 }
@@ -93,7 +91,7 @@ function elsewhere(card: FnCard): string[] {
 }
 
 function FunctionCardImpl(p: FunctionCardProps) {
-  const { card, state, detail, syms } = p;
+  const { card, state, open, syms } = p;
   const peek = usePeek();
   const s = card.summary;
   const nLines = card.end - card.start + 1;
@@ -105,7 +103,7 @@ function FunctionCardImpl(p: FunctionCardProps) {
   const cls = [
     "iso-card",
     "card",
-    `lvl-${detail}`,
+    open ? "open" : "row",
     card.exported ? "iso-card-exported" : "",
     state === "sel" ? "iso-card-sel" : state === "dep" ? "iso-card-dep" : state === "user" ? "iso-card-user" : "",
     state === "dim" ? "dim" : "",
@@ -126,8 +124,7 @@ function FunctionCardImpl(p: FunctionCardProps) {
       className="card-h iso-card-h"
       role="button"
       tabIndex={0}
-      aria-label={`Focus ${card.name}`}
-      aria-pressed={state === "sel"}
+      aria-expanded={open}
       onClick={(e) => p.onHeader(card.name, isCmd(e))}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -136,12 +133,17 @@ function FunctionCardImpl(p: FunctionCardProps) {
         }
       }}
     >
-      <code className="iso-fname">{detail === "glance" ? card.name : <CamelName name={card.name} />}</code>
-      {card.exported && <span className="iso-pill">export</span>}
-      {detail === "glance" && (
-        <span className="glance-desc">{desc ? firstSentence(desc) : <code>{inlineText(layoutSig(card.sig, "read").params, layoutSig(card.sig, "read").returns)}</code>}</span>
+      <span className={`tw${open ? " open" : ""}`}>
+        <Icon name="forward" size={12} />
+      </span>
+      <code className="iso-fname">{!open ? card.name : <CamelName name={card.name} />}</code>
+      {open && card.exported && <span className="iso-pill">exported</span>}
+      {!open && (
+        <span className="glance-desc">
+          {s?.desc && s.ai && <AiMark model={s.model} />}
+          {desc ? firstSentence(desc) : <code>{inlineText(layoutSig(card.sig, "read").params, layoutSig(card.sig, "read").returns)}</code>}</span>
       )}
-      {detail === "glance" && warns.length > 0 && (
+      {!open && warns.length > 0 && (
         <span className="warn-count" {...peek.bind(() => ({ kind: "text", title: plural(warns.length, "possible bug"), body: warns.map((w, i) => <p key={i}>{w.text}</p>) }))}>
           <span className="iso-note-ic" aria-hidden="true">
             !
@@ -150,17 +152,16 @@ function FunctionCardImpl(p: FunctionCardProps) {
           <span className="sr-only"> {plural(warns.length, "possible bug")}</span>
         </span>
       )}
-      {detail === "glance" && (
+      {!open && (
         <span className={`callers-count${out.files ? " from-outside" : ""}`} title={nCallers ? callersTitle : "No caller found in the repo"}>
-          {nCallers ? `← ${fmtInt(out.files + p.callers.length)}` : "← 0"}
-          <span className="sr-only"> callers</span>
+          {nCallers ? `used ${fmtInt(out.files + p.callers.length)}×` : ""}
         </span>
       )}
-      <span className="iso-lines">{lineRange(card.start, card.end)}</span>
+      {open && <span className="iso-lines">{lineRange(card.start, card.end)}</span>}
     </div>
   );
 
-  if (detail === "glance")
+  if (!open)
     return (
       <article className={cls} id={`card-${card.name}`} data-card={card.name} hidden={p.hidden}>
         {header}
@@ -201,16 +202,26 @@ function FunctionCardImpl(p: FunctionCardProps) {
       {header}
       {desc && (
         <p className="iso-desc">
+          {s?.desc && s.ai && <AiMark model={s.model} />}
           {desc}
-          {s?.ai && <AiMark model={s.model} />}
         </p>
       )}
+      <div className="card-actions">
+        {card.unit && (
+          <button type="button" className="iso-btn primary" onClick={() => p.onOpenFlow(p.path, card.unit!)} title="Its calls in order, followed across files">
+            <Icon name="play" size={14} /> See what happens when it runs
+          </button>
+        )}
+        <button type="button" className="iso-btn" aria-expanded={p.codeOpen} onClick={() => p.onToggleCode(card.name)}>
+          {p.codeOpen ? "Hide code" : `Code, ${plural(nLines, "line")}`}
+        </button>
+      </div>
       <dl className="iso-deps card-rel">
-        <dt>Called by</dt>
+        <dt>Used by</dt>
         <dd>
           {shown.map(outsideRef)}
           {moreOutside > 0 && (
-            <button type="button" className="link-quiet" onClick={() => p.onShowUses(card.name)} title="Show them in the neighbourhood">
+            <button type="button" className="link-quiet" onClick={() => p.onShowUses(card.name)} title="Show them beside this">
               + {fmtInt(moreOutside)} more {moreOutside === 1 ? "file" : "files"}
             </button>
           )}
@@ -229,7 +240,7 @@ function FunctionCardImpl(p: FunctionCardProps) {
             </button>
           ))}
           {out.testFiles > 0 && (
-            <button type="button" className="link-quiet" onClick={() => p.onShowUses(card.name)} title="Show them in the neighbourhood">
+            <button type="button" className="link-quiet" onClick={() => p.onShowUses(card.name)} title="Show them beside this">
               {out.files + p.callers.length > 0 ? "+ " : ""}
               {plural(out.testFiles, "test file")}
             </button>
@@ -287,7 +298,7 @@ function FunctionCardImpl(p: FunctionCardProps) {
           )}
           {nImports > 0 && (
             <button type="button" className="link-quiet" aria-expanded={p.importsOpen} onClick={() => p.onToggleImports(card.name)}>
-              {p.importsOpen ? "hide imports" : `uses ${plural(nImports, "import")} ›`}
+              {p.importsOpen ? "hide imports" : `${plural(nImports, "import")}`}
             </button>
           )}
         </dd>
@@ -298,17 +309,7 @@ function FunctionCardImpl(p: FunctionCardProps) {
           </>
         )}
       </dl>
-      <div className="card-actions">
-        <button type="button" className="iso-btn-reveal" aria-expanded={p.codeOpen} onClick={() => p.onToggleCode(card.name)}>
-          {p.codeOpen ? "Hide code" : "Show code"} · {plural(nLines, "line")}
-        </button>
-        {card.unit && (
-          <button type="button" className="iso-btn-reveal story-link" onClick={() => p.onOpenStory(p.path, card.unit!)} title="Its story: every call in order, followed across files">
-            What happens when this runs ›
-          </button>
-        )}
-      </div>
-      {p.codeOpen && <CodeView path={p.path} start={card.start} end={card.end} fit context={p.codeContext} stepLine={p.stepLine} stepNonce={p.stepNonce} ariaLabel={`Code of ${card.name}, lines ${card.start} to ${card.end}`} />}
+      {p.codeOpen && <CodeView path={p.path} start={card.start} end={card.end} fit context={p.codeContext} ariaLabel={`Code of ${card.name}, lines ${card.start} to ${card.end}`} />}
     </article>
   );
 }

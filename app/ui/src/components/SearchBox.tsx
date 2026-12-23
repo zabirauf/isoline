@@ -1,22 +1,35 @@
-// Repo-wide search over files and symbols. "/" focuses it from anywhere; results update as
-// you type; arrows move, Enter opens, Esc closes.
+// Jump to any file or function by name. "/" or Cmd-K focuses it from anywhere. Empty, it offers
+// the places seen last. A function can be opened, or followed as a flow.
 import { useEffect, useRef, useState } from "react";
 import type { SearchHit } from "../ipc/bindings/SearchHit";
 import { api } from "../ipc/api";
+import { dirname, plural } from "../lib/format";
+import { Icon, type IconName } from "./Icon";
 
-export function SearchBox({ enabled, onPick }: { enabled: boolean; onPick(hit: SearchHit): void }) {
+export interface Recent {
+  label: string;
+  where: string;
+  icon: IconName;
+  go(): void;
+}
+
+const runs = (h: SearchHit) => h.symbolKind === "function" || h.symbolKind === "method";
+
+export function SearchBox({ recent, onPick, onFlow }: { recent: Recent[]; onPick(hit: SearchHit): void; onFlow(path: string, unit: string): void }) {
   const [q, setQ] = useState("");
-  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
+  const query = q.trim();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
-      const t = e.target as HTMLElement;
-      if (t.closest("input, textarea, select, .monaco-editor, [contenteditable]")) return;
+      const cmdK = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k";
+      if (!cmdK && (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey)) return;
+      if ((e.target as HTMLElement).closest(cmdK ? ".term-panel, dialog" : "input, textarea, select, .monaco-editor, [contenteditable], .term-panel, dialog")) return;
       e.preventDefault();
       input.current?.focus();
       input.current?.select();
@@ -26,47 +39,67 @@ export function SearchBox({ enabled, onPick }: { enabled: boolean; onPick(hit: S
   }, []);
 
   useEffect(() => {
-    const query = q.trim();
-    if (!query || !enabled) {
-      setHits([]);
-      return;
-    }
     const my = ++seq.current;
+    setActive(0);
+    if (!query) return setHits(null);
     const t = setTimeout(() => {
-      api
-        .search(query, 30)
-        .then((h) => {
-          if (my === seq.current) {
-            setHits(h);
-            setActive(0);
-          }
-        })
-        .catch(() => my === seq.current && setHits([]));
+      api.search(query, 30).then(
+        (h) => my === seq.current && (setHits(h), setFailed(false), setActive(0)),
+        () => my === seq.current && (setHits([]), setFailed(true)),
+      );
     }, 90);
     return () => clearTimeout(t);
-  }, [q, enabled]);
+  }, [query]);
 
-  const pick = (h: SearchHit) => {
+  const done = (f: () => void) => {
     setOpen(false);
+    setQ("");
     input.current?.blur();
-    onPick(h);
+    f();
   };
-
-  const showPop = open && q.trim().length > 0;
+  const count = query ? (hits?.length ?? 0) : recent.length;
+  const enter = (flow: boolean) => {
+    if (!query) return recent[active] && done(recent[active].go);
+    const h = hits?.[active];
+    if (h) done(() => (flow && runs(h) ? onFlow(h.path, h.name) : onPick(h)));
+  };
+  const show = open && (query.length > 0 || recent.length > 0);
+  const row = (i: number, props: { key: string; icon: IconName; name: string; where: string; flow?: () => void; pick: () => void }) => (
+    <li key={props.key} id={`hit-${i}`} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => e.preventDefault()} onMouseEnter={() => setActive(i)} onClick={() => done(props.pick)}>
+      <Icon name={props.icon} />
+      <code className="hn">{props.name}</code>
+      <span className="hp">{props.where}</span>
+      {props.flow && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className="iso-btn-drill"
+          title="See what happens when it runs (Shift+Enter)"
+          onClick={(e) => {
+            e.stopPropagation();
+            done(props.flow!);
+          }}
+        >
+          Flow
+        </button>
+      )}
+    </li>
+  );
   return (
-    <div className="searchbox">
+    <div className="searchbox main-search" data-guide="search">
+      <Icon name="search" />
       <input
         ref={input}
         className="iso-search top-search"
-        type="search"
-        placeholder={enabled ? "Search files and symbols   ( / )" : "Open a repo to search"}
-        aria-label="Search files and symbols"
-        aria-expanded={showPop}
+        type="text"
+        placeholder="Go to a file or function"
+        aria-label="Go to a file or function"
+        aria-expanded={show}
         aria-controls="search-results"
-        aria-activedescendant={showPop && hits[active] ? `hit-${active}` : undefined}
+        aria-activedescendant={show && count ? `hit-${active}` : undefined}
         role="combobox"
-        disabled={!enabled}
-        title={enabled ? undefined : "Search works once a repo is open"}
+        autoComplete="off"
+        spellCheck={false}
         value={q}
         onChange={(e) => {
           setQ(e.target.value);
@@ -75,39 +108,35 @@ export function SearchBox({ enabled, onPick }: { enabled: boolean; onPick(hit: S
         onFocus={() => setOpen(true)}
         onBlur={() => setTimeout(() => setOpen(false), 120)}
         onKeyDown={(e) => {
-          if (e.key === "ArrowDown") (e.preventDefault(), setActive((a) => Math.min(hits.length - 1, a + 1)));
+          if (e.key === "ArrowDown") (e.preventDefault(), setActive((a) => Math.min(count - 1, a + 1)));
           else if (e.key === "ArrowUp") (e.preventDefault(), setActive((a) => Math.max(0, a - 1)));
-          else if (e.key === "Enter" && hits[active]) (e.preventDefault(), pick(hits[active]));
+          else if (e.key === "Enter") (e.preventDefault(), enter(e.shiftKey));
           else if (e.key === "Escape") {
             e.stopPropagation();
             if (q) setQ("");
             else input.current?.blur();
-            setOpen(false);
           }
         }}
       />
-      {showPop && (
-        <ul className="search-pop" id="search-results" role="listbox" aria-label="Search results">
-          {hits.length === 0 && <li className="muted empty">No file or symbol matches “{q.trim()}”.</li>}
-          {hits.map((h, i) => (
-            <li
-              key={h.kind + h.path + h.name + (h.line ?? "")}
-              id={`hit-${i}`}
-              role="option"
-              aria-selected={i === active}
-              className={i === active ? "on" : ""}
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => setActive(i)}
-              onClick={() => pick(h)}
-            >
-              <span className="hk">{h.kind === "file" ? "file" : (h.symbolKind ?? "symbol")}</span>
-              <code className="hn">{h.name}</code>
-              <span className="hp">
-                {h.path}
-                {h.line ? `:${h.line}` : ""}
-              </span>
-            </li>
-          ))}
+      {!q && !open && <kbd aria-hidden="true">/</kbd>}
+      {show && (
+        <ul className="search-pop" id="search-results" role="listbox" aria-label={query ? "Search results" : "Places seen last"}>
+          {!query && <li className="pop-h" role="presentation">Seen last</li>}
+          {!query && recent.map((r, i) => row(i, { key: String(i), icon: r.icon, name: r.label, where: r.where, pick: r.go }))}
+          {query && !hits && <li className="empty">Searching…</li>}
+          {query && hits?.length === 0 && <li className="empty">{failed ? "The search did not work. Try again." : `No file or function matches “${query}”.`}</li>}
+          {query &&
+            hits?.map((h, i) =>
+              row(i, {
+                key: h.kind + h.path + h.name + (h.line ?? ""),
+                icon: h.kind === "file" ? "file" : "code",
+                name: h.name,
+                where: h.kind === "file" ? dirname(h.path) : `${h.path}${h.line ? `:${h.line}` : ""}`,
+                flow: runs(h) ? () => onFlow(h.path, h.name) : undefined,
+                pick: () => onPick(h),
+              }),
+            )}
+          {query && !!hits?.length && <li className="sr-only" role="presentation" aria-live="polite">{plural(hits.length, "result")}</li>}
         </ul>
       )}
     </div>

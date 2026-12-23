@@ -394,8 +394,9 @@ export const ModuleMapCanvas = forwardRef<ModuleMapHandle, Props>(function Modul
       const sx = col.x * k + x;
       const sw = Math.max(col.w * k, 1);
       if (sx + sw < 0 || sx > w) continue;
-      ctx.font = '600 11px "IBM Plex Sans Condensed", sans-serif';
-      const text = (sw >= 120 ? col.label : `Depth ${col.level}`).toUpperCase();
+      ctx.font = '500 12px "IBM Plex Sans", sans-serif';
+      const text = col.label;
+      if (!text) continue;
       const tw = ctx.measureText(text).width;
       if (sx < lastRight + 8) continue;
       ctx.fillStyle = P.muted;
@@ -500,7 +501,7 @@ export const ModuleMapCanvas = forwardRef<ModuleMapHandle, Props>(function Modul
         className="mmap-canvas"
         tabIndex={0}
         role="img"
-        aria-label={`Module map: ${plural(map.modules.length, "module")}, ${plural(map.edges.length, "dependency", "dependencies")}`}
+        aria-label={`Folder groups: ${plural(map.modules.length, "group")}, ${plural(map.edges.length, "dependency", "dependencies")}`}
         onPointerDown={(e) => {
           drag.current = { x: e.clientX, y: e.clientY, tx: T.current.x, ty: T.current.y, moved: false };
           e.currentTarget.setPointerCapture(e.pointerId);

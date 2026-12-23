@@ -35,63 +35,49 @@ const browser = await chromium.launch();
 
 for (const scheme of schemes) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: scheme, deviceScaleFactor: 1 });
-  // A returning reader: first-run hint dismissed.
-  await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ detail: "read", hintSeen: true, aiNoticeHidden: false })));
+  // A returning reader: the guide is done.
+  await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ guideSeen: true })));
   const page = await ctx.newPage();
   page.on("request", (r) => {
     const u = r.url();
     if (!u.startsWith(base) && !u.startsWith("data:") && !u.startsWith("blob:")) problems.push(`network request: ${u}`);
   });
   page.on("pageerror", (e) => problems.push(`page error (${scheme}): ${e.message}`));
-  page.on("console", (m) => m.type() === "error" && problems.push(`console error (${scheme}): ${m.text()}`));
+  // A bridge without --terminal answers 400 when the app asks how terminals are drawn.
+  page.on("console", (m) => m.type() === "error" && !m.location().url.endsWith("/term_native") && problems.push(`console error (${scheme}): ${m.text()}`));
   const t0 = Date.now();
   await page.goto(`${base}?backend=http&repo=${encodeURIComponent(repo)}&open=${encodeURIComponent(file)}`);
-  await page.locator(".workbench").first().waitFor({ timeout: 120000 });
-  await page.locator(".iso-card, .workbench.plain, .nb-sec").first().waitFor({ timeout: 120000 }).catch(() => {});
+  await page.locator(".f-side").first().waitFor({ timeout: 120000 });
+  await page.locator(".iso-card, .nb-sec, .whole-file").first().waitFor({ timeout: 120000 }).catch(() => {});
   await wait(1200);
   console.log(`${scheme}: file view ready in ${Date.now() - t0} ms`);
   await page.screenshot({ path: `${out}/${name}-file-${scheme}.png` });
-  if (fn && scheme === schemes[0]) {
-    // Hover peek over a type in the signature, the ⌘-hold state, and the list level.
-    const card = page.locator(`.iso-card[data-card="${fn}"]`);
-    const ty = card.locator(".iso-sig button.ty").first();
-    if (await ty.count()) {
-      await ty.hover();
-      await page.locator(".iso-peek").waitFor({ timeout: 5000 });
-      await page.locator(".iso-peek .peek-code .row, .iso-peek .muted").first().waitFor({ timeout: 10000 });
-      await wait(400);
-      await page.screenshot({ path: `${out}/${name}-peek-${scheme}.png` });
-    } else problems.push(`no typed signature on ${fn}`);
-    await page.mouse.move(420, 640);
-    await wait(500);
-    await page.keyboard.down(process.platform === "darwin" ? "Meta" : "Control");
-    await wait(250);
-    await page.screenshot({ path: `${out}/${name}-cmd-hold-${scheme}.png` });
-    await page.keyboard.up(process.platform === "darwin" ? "Meta" : "Control");
-    await page.locator(".pane-left").click({ position: { x: 4, y: 4 } });
-    await page.keyboard.press("1");
-    await wait(500);
-    await page.screenshot({ path: `${out}/${name}-list-${scheme}.png` });
-    await page.keyboard.press("2");
-    await wait(400);
-  }
   if (fn) {
-    // Focus the function, then open its story: the one drawing of what it calls.
-    const head = page.locator(`.card-h[aria-label="Focus ${fn}"]`);
-    if (await head.count()) {
-      await head.first().click();
+    // Open the function in the list, then follow what happens when it runs.
+    const card = page.locator(`.iso-card[data-card="${fn}"]`);
+    if (await card.count()) {
+      await card.locator(".card-h").click();
       await page.locator(".iso-card-sel").waitFor({ timeout: 30000 });
       await wait(700);
-      await page.screenshot({ path: `${out}/${name}-focus-${scheme}.png` });
-      const story = page.locator(`.iso-card[data-card="${fn}"] .story-link`);
-      if (await story.count()) {
-        await story.click();
+      await page.screenshot({ path: `${out}/${name}-function-${scheme}.png` });
+      const ty = card.locator(".iso-sig button.ty").first();
+      if (await ty.count()) {
+        await ty.hover();
+        await page.locator(".iso-peek").waitFor({ timeout: 5000 });
+        await page.locator(".iso-peek .peek-code .row, .iso-peek .muted").first().waitFor({ timeout: 10000 });
+        await wait(400);
+        await page.screenshot({ path: `${out}/${name}-peek-${scheme}.png` });
+        await page.mouse.move(420, 640);
+      }
+      const flow = card.locator(".card-actions .primary");
+      if (await flow.count()) {
+        await flow.click();
         await page.locator(".story svg").first().waitFor({ timeout: 30000 });
         await wait(900);
-        await page.screenshot({ path: `${out}/${name}-story-${scheme}.png` });
+        await page.screenshot({ path: `${out}/${name}-flow-${scheme}.png` });
       }
     } else {
-      problems.push(`no card for ${fn}`);
+      problems.push(`no function ${fn} in the list`);
     }
   }
   await ctx.close();

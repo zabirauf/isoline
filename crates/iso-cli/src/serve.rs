@@ -23,9 +23,108 @@ pub struct ServeArgs {
     /// Serve terminals (a shell for any local page that can reach the port): for tests only.
     #[arg(long)]
     pub terminal: bool,
+    /// Answer AI commands from a built-in mock, for tests: `mock` writes made-up text, `fail`
+    /// refuses every request. No model is called and nothing leaves the machine.
+    #[arg(long, value_name = "mock|fail")]
+    pub ai: Option<String>,
+}
+
+/// The mock AI: stored answers are kept in the data folder, as in the app.
+struct MockAi {
+    ai: Arc<iso_ai::AiEngine>,
+    signed_in: std::sync::atomic::AtomicBool,
+    next_job: std::sync::atomic::AtomicU64,
+}
+
+impl MockAi {
+    fn open(data: &Path, fail: bool) -> Result<Self> {
+        let provider = iso_ai::MockProvider::with_responder(move |req| {
+            // Slow enough to be seen working.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if fail {
+                return Err(iso_ai::AiError::Provider(
+                    "the mock refuses every request".into(),
+                ));
+            }
+            Ok(iso_ai::mock::mock_answer(&req.system, &req.prompt))
+        });
+        Ok(MockAi {
+            ai: Arc::new(iso_ai::AiEngine::open(
+                &data.join("ai_cache.sqlite"),
+                Arc::new(provider),
+            )?),
+            signed_in: true.into(),
+            next_job: 0.into(),
+        })
+    }
+
+    fn status(&self, st: &State) -> Value {
+        let signed_in = self.signed_in.load(std::sync::atomic::Ordering::Relaxed);
+        let on = st.engine.read().as_ref().is_some_and(|e| e.ai_enabled());
+        json!({
+            "sidecar": if signed_in { "ready" } else { "off" }, "signedIn": signed_in,
+            "user": signed_in.then_some("mock-user"), "models": [], "enabledForRepo": on,
+            "mock": true, "deviceCode": null, "message": null
+        })
+    }
+
+    /// The commands the app has in `app/src-tauri/src/ai.rs`, without a sidecar.
+    fn dispatch(&self, st: &State, cmd: &str, args: &Value) -> Option<Result<Value>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let scope = || -> Result<iso_core::ipc::AiScope> {
+            Ok(serde_json::from_value(
+                arg(args, "scope").context("missing scope")?.clone(),
+            )?)
+        };
+        let path = arg(args, "path").and_then(|v| v.as_str());
+        Some(match cmd {
+            "ai_status" | "ai_sign_in_cancel" => Ok(self.status(st)),
+            "ai_sign_in" | "ai_sign_out" => {
+                self.signed_in.store(cmd == "ai_sign_in", Relaxed);
+                Ok(self.status(st))
+            }
+            "ai_enable" => (|| {
+                let on = arg(args, "enabled").and_then(|v| v.as_bool());
+                engine(st)?.set_ai_enabled(on.unwrap_or(false))?;
+                Ok(self.status(st))
+            })(),
+            "ai_estimate" => (|| {
+                Ok(serde_json::to_value(engine(st)?.ai_estimate(
+                    &self.ai,
+                    scope()?,
+                    path,
+                )?)?)
+            })(),
+            "ai_run" => (|| {
+                let (eng, scope) = (engine(st)?, scope()?);
+                let budget = arg(args, "budgetUsd")
+                    .and_then(|v| v.as_f64())
+                    .context("missing budgetUsd")?;
+                let estimate = eng.ai_estimate(&self.ai, scope, path)?;
+                let job_id = self.next_job.fetch_add(1, Relaxed) + 1;
+                let (ai, clients) = (Arc::clone(&self.ai), Arc::clone(&st.clients));
+                let path = path.map(str::to_string);
+                std::thread::spawn(move || {
+                    let send = |event: &str, v: Value| broadcast(&clients, event, v);
+                    let res = eng.ai_run(&ai, scope, path.as_deref(), budget, &mut |p| {
+                        send("ai_progress", json!(p.to_ipc(job_id)));
+                    });
+                    if let Ok(rep) = &res {
+                        for p in &rep.leaf.updated_paths {
+                            send("summary_ready", json!({ "path": p }));
+                        }
+                    }
+                    send("ai_job_done", json!(iso_engine::job_done(job_id, &res)));
+                });
+                Ok(json!({ "jobId": job_id, "estimate": estimate }))
+            })(),
+            _ => return None,
+        })
+    }
 }
 
 struct State {
+    ai: Option<MockAi>,
     data: Option<PathBuf>,
     engine: RwLock<Option<Arc<Engine>>>,
     clients: Arc<Mutex<Vec<Sender<String>>>>,
@@ -46,7 +145,16 @@ pub fn run(data: Option<&Path>, args: ServeArgs) -> Result<()> {
         "serving http://{addr}/?backend=http (UI from {})",
         args.ui.display()
     );
+    let ai = match args.ai.as_deref() {
+        None => None,
+        Some(mode @ ("mock" | "fail")) => {
+            let dir = data.map_or_else(iso_engine::data_dir, Path::to_path_buf);
+            Some(MockAi::open(&dir, mode == "fail")?)
+        }
+        Some(other) => return Err(anyhow!("--ai takes mock or fail, not {other}")),
+    };
     let st = Arc::new(State {
+        ai,
         data: data.map(Path::to_path_buf),
         engine: RwLock::new(None),
         clients: Arc::new(Mutex::new(Vec::new())),
@@ -178,6 +286,9 @@ fn engine(st: &State) -> Result<Arc<Engine>> {
 }
 
 fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
+    if let Some(out) = st.ai.as_ref().and_then(|m| m.dispatch(st, cmd, args)) {
+        return out;
+    }
     Ok(match cmd {
         "open_repo" => {
             let path = s(args, "path")?;
@@ -191,6 +302,10 @@ fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
                 let msg = json!({ "event": e.name(), "payload": e.payload() }).to_string();
                 clients.lock().retain(|c| c.send(msg.clone()).is_ok());
             })));
+            if let Some(m) = &st.ai {
+                let ai = Arc::clone(&m.ai);
+                eng.set_ai_hook(Some(Arc::new(iso_engine::AiLayer { ai })));
+            }
             *st.engine.write() = Some(Arc::clone(&eng));
             let bg = Arc::clone(&eng);
             std::thread::spawn(move || {
@@ -309,6 +424,13 @@ fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
             "enabledForRepo": false, "mock": false, "deviceCode": null,
             "message": "AI summaries are not available over the HTTP bridge."
         }),
+        "ai_texts" => {
+            let paths: Vec<String> = arg(args, "paths")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            serde_json::to_value(engine(st)?.ai_texts(&paths)?)?
+        }
+        "ai_coverage" => serde_json::to_value(engine(st)?.ai_coverage()?)?,
         "ai_requests" => json!([]),
         "ai_request" | "ai_requests_clear" => Value::Null,
         "ai_config" | "ai_set_config" => {

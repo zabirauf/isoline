@@ -29,12 +29,19 @@ export interface MapLayout {
   apartY: number | null;
 }
 
+/** A short drawing stands a little below the top edge instead of leaving all the room under it. */
+export function lowered(l: MapLayout, viewH: number): MapLayout {
+  const by = Math.round(Math.min(110, Math.max(0, (viewH - l.height) * 0.3)));
+  if (!by) return l;
+  return { ...l, rects: new Map([...l.rects].map(([id, r]) => [id, { ...r, y: r.y + by }])), height: l.height + by, apartY: l.apartY === null ? null : l.apartY + by };
+}
+
 const SIZES: { density: Density; h: number; gap: number }[] = [
-  { density: "full", h: 76, gap: 48 },
-  { density: "medium", h: 58, gap: 38 },
+  { density: "full", h: 80, gap: 48 },
+  { density: "medium", h: 62, gap: 38 },
   // Rows closer together, before the descriptions are given up.
-  { density: "medium", h: 56, gap: 30 },
-  { density: "small", h: 36, gap: 30 },
+  { density: "medium", h: 60, gap: 28 },
+  { density: "small", h: 38, gap: 28 },
 ];
 /** Narrowest box: wide enough for a few words of description, or for a name when room is short. */
 const WORDS_W = 176;

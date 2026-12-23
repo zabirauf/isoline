@@ -1,95 +1,98 @@
 import { describe, expect, it } from "vitest";
-import { describe as label, EMPTY_HISTORY, goBack, goForward, pageLocation, push, type Location } from "./history";
-import { DEFAULT_PREFS, detailForKey, loadPrefs, PREFS_KEY, savePrefs, type KeyValueStore } from "./prefs";
+import { areaOf, canBack, canForward, current, describe as label, refine, startHistory, trail, travel, visit, type Place } from "./history";
+import { DEFAULT_PREFS, loadPrefs, PREFS_KEY, savePrefs, type KeyValueStore } from "./prefs";
 
-const loc = (path: string, selection: string | null = null, scroll = 0): Location => ({ path, symbol: null, line: null, selection, scroll });
+const map = (path: string): Place => ({ kind: "map", path });
+const file = (path: string, symbol: string | null = null): Place => ({ kind: "file", path, symbol, line: null });
 
-describe("location history", () => {
-  it("goes back to where the reader was, then forward again", () => {
-    let h = push(EMPTY_HISTORY, loc("src/a.ts", "run", 340));
-    const here = loc("src/types.ts", "AgentHarness");
-    const b = goBack(h, here)!;
-    expect(b.to).toEqual(loc("src/a.ts", "run", 340));
-    h = b.history;
-    expect(h.back).toHaveLength(0);
-    expect(h.forward).toEqual([here]);
-    const f = goForward(h, b.to)!;
-    expect(f.to).toEqual(here);
-    expect(f.history.back).toEqual([b.to]);
-    expect(goBack(EMPTY_HISTORY, here)).toBe(null);
+describe("history", () => {
+  it("gives a place back as it looked when it was left", () => {
+    let h = startHistory(map(""));
+    h = visit(h, map("src"), { selected: "src" });
+    h = visit(h, file("src/a.ts"), { selected: "src/a.ts", scroll: 40 });
+    h = travel(h, -1, { tab: "code" })!;
+    expect(current(h).place).toEqual(map("src"));
+    expect(current(h).view).toEqual({ selected: "src/a.ts", scroll: 40 });
+    h = travel(h, 1, { selected: null })!;
+    expect(current(h).view).toEqual({ tab: "code" });
+    expect(travel(h, 1, null)).toBe(null);
+    h = travel(h, -2, null)!;
+    expect(current(h).view).toEqual({ selected: "src" });
+    expect(canBack(h)).toBe(false);
   });
 
-  it("clears forward on a new navigation and does not record the same spot twice", () => {
-    let h = push(EMPTY_HISTORY, loc("a"));
-    h = goBack(h, loc("b"))!.history;
-    expect(h.forward).toHaveLength(1);
-    h = push(h, loc("a"));
-    expect(h.forward).toHaveLength(0);
-    h = push(h, loc("a"));
-    expect(h.back).toHaveLength(1);
+  it("drops what was ahead when the reader goes somewhere new", () => {
+    let h = visit(visit(startHistory(map("")), map("a"), 1), map("a/b"), 2);
+    h = travel(h, -2, 3)!;
+    expect(canForward(h)).toBe(true);
+    h = visit(h, map("c"), 4);
+    expect(canForward(h)).toBe(false);
+    expect(h.entries.map((e) => (e.place as { path: string }).path)).toEqual(["", "c"]);
   });
 
-  it("titles a destination with the file and the selection", () => {
-    expect(label(loc("src/agents/harness/lifecycle.ts", "startAgentRun"))).toBe("lifecycle.ts · startAgentRun");
-    expect(label(loc("README.md"))).toBe("README.md");
-  });
-});
-
-describe("history across pages", () => {
-  it("returns from a file to the folder of the map it was opened from", () => {
-    const h = push(EMPTY_HISTORY, pageLocation({ kind: "map", path: "src/api" }));
-    expect(goBack(h, loc("src/api/a.ts"))!.to.page).toEqual({ kind: "map", path: "src/api" });
+  it("does not record the same place twice in a row, and tells two visits apart", () => {
+    const h = visit(startHistory(map("")), map(""), "x");
+    expect(h.entries).toHaveLength(1);
+    const g = visit(visit(h, map("a"), null), map(""), null);
+    expect(g.entries[0].id).not.toBe(g.entries[2].id);
   });
 
-  it("records a folder or a story once, and tells different ones apart", () => {
-    let h = push(EMPTY_HISTORY, pageLocation({ kind: "map", path: "src" }));
-    h = push(h, pageLocation({ kind: "map", path: "src" }));
-    expect(h.back).toHaveLength(1);
-    h = push(h, pageLocation({ kind: "map", path: "src/api" }));
-    h = push(h, pageLocation({ kind: "story", path: "src/a.ts", unit: "run" }));
-    h = push(h, pageLocation({ kind: "story", path: "src/a.ts", unit: "stop" }));
-    h = push(h, loc(""));
-    expect(h.back).toHaveLength(5);
-  });
-
-  it("titles each page", () => {
-    expect(label(pageLocation({ kind: "map", path: "" }))).toBe("the map");
-    expect(label(pageLocation({ kind: "map", path: "src" }))).toBe("the map of src");
-    expect(label(pageLocation({ kind: "story", path: "a.ts", unit: "run" }))).toBe("the story of run");
+  it("renames a visit in place, and keeps the list short", () => {
+    let h = visit(startHistory(map("")), map("only"), null);
+    const id = current(h).id;
+    h = refine(h, map("only/child"));
+    expect(current(h)).toMatchObject({ id, place: map("only/child") });
+    for (let i = 0; i < 300; i++) h = visit(h, map(`p${i}`), i);
+    expect(h.entries).toHaveLength(100);
+    expect(h.at).toBe(99);
+    expect(current(travel(h, -1, null)!).view).toBe(299);
   });
 });
 
-describe("detail-level persistence", () => {
+describe("the trail", () => {
+  const names = (p: Place) => trail(p, "app").map((c) => c.label);
+  it("leads from the repo to where the reader stands", () => {
+    expect(names(map(""))).toEqual(["app"]);
+    expect(names(map("src/api"))).toEqual(["app", "src", "api"]);
+    expect(names(map("src/*"))).toEqual(["app", "src", "smaller parts"]);
+    expect(names(file("src/api/a.ts"))).toEqual(["app", "src", "api", "a.ts"]);
+    expect(names({ kind: "flow", path: "src/a.ts", unit: "run" })).toEqual(["app", "src", "a.ts", "run"]);
+    expect(names({ kind: "connect", from: "", to: "" })).toEqual(["app", "Flows", "Connect two places"]);
+  });
+  it("makes every step but the last one a way back up", () => {
+    const t = trail({ kind: "flow", path: "src/a.ts", unit: "run" }, "app");
+    expect(t.map((c) => c.to)).toEqual([map(""), map("src"), { kind: "file", path: "src/a.ts" }, null]);
+  });
+  it("names places in the Back list and puts each under one of three", () => {
+    expect(label(file("src/a.ts", "run"))).toBe("a.ts, run");
+    expect(label(map(""), "app")).toBe("app");
+    expect(label({ kind: "connect", from: "a/b.ts#go", to: "c" })).toBe("go to c");
+    expect(areaOf({ kind: "flow", path: "a", unit: "b" })).toBe("flows");
+    expect(areaOf(file("a"))).toBe("map");
+  });
+});
+
+describe("preferences", () => {
   const mem = (): KeyValueStore & { data: Record<string, string> } => {
     const data: Record<string, string> = {};
     return { data, getItem: (k) => data[k] ?? null, setItem: (k, v) => void (data[k] = v) };
   };
 
-  it("defaults to cards and survives a save and load", () => {
+  it("survive a save and a load", () => {
     const s = mem();
     expect(loadPrefs(s)).toEqual(DEFAULT_PREFS);
-    savePrefs({ ...DEFAULT_PREFS, detail: "glance", hintSeen: true }, s);
+    expect(DEFAULT_PREFS.guideSeen).toBe(false);
+    savePrefs({ ...DEFAULT_PREFS, guideSeen: true, files: true }, s);
     expect(Object.keys(s.data)).toEqual([PREFS_KEY]);
-    expect(loadPrefs(s).detail).toBe("glance");
-    expect(loadPrefs(s).hintSeen).toBe(true);
+    expect(loadPrefs(s)).toMatchObject({ guideSeen: true, files: true });
   });
 
-  it("reads the third level of older versions as cards", () => {
+  it("ignore bad values and keys that are gone", () => {
     const s = mem();
-    s.setItem(PREFS_KEY, JSON.stringify({ detail: "dig" }));
-    expect(loadPrefs(s).detail).toBe("read");
-  });
-
-  it("ignores bad values and unknown keys", () => {
-    const s = mem();
-    s.setItem(PREFS_KEY, JSON.stringify({ detail: "everything", hintSeen: "yes", extra: 1 }));
+    s.setItem(PREFS_KEY, JSON.stringify({ detail: "glance", hintSeen: true, guideSeen: "yes", extra: 1 }));
     expect(loadPrefs(s)).toEqual(DEFAULT_PREFS);
     s.setItem(PREFS_KEY, "{not json");
     expect(loadPrefs(s)).toEqual(DEFAULT_PREFS);
     expect(loadPrefs(null)).toEqual(DEFAULT_PREFS);
-  });
-
-  it("maps keys 1 and 2 to the levels", () => {
-    expect([detailForKey("1"), detailForKey("2"), detailForKey("3")]).toEqual(["glance", "read", null]);
   });
 });

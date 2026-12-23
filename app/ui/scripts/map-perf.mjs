@@ -10,7 +10,7 @@ const server = await preview({ root: ui, preview: { port: 4319, strictPort: true
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: dpr });
 await ctx.addInitScript(() => {
-  localStorage.setItem("isoline.prefs.v1", JSON.stringify({ hintSeen: true, flowKeySeen: true }));
+  localStorage.setItem("isoline.prefs.v1", JSON.stringify({ guideSeen: true }));
   // Main-thread tasks over 50 ms (React renders, layout, canvas work) per phase.
   window.__long = [];
   new PerformanceObserver((l) => window.__long.push(...l.getEntries().map((e) => Math.round(e.duration)))).observe({ type: "longtask", buffered: true });
@@ -18,7 +18,9 @@ await ctx.addInitScript(() => {
 const page = await ctx.newPage();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 await page.goto("http://localhost:4319/" + q);
-await page.getByRole("button", { name: "~/code/openclaw" }).click();
+await page.locator(".start-recent button").first().click();
+await page.locator(".repo-menu button").click();
+await page.getByRole("menuitem", { name: /About this repo/ }).click();
 const canvas = page.locator(".mmap-canvas");
 await canvas.waitFor();
 await wait(800);

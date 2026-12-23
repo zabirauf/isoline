@@ -393,6 +393,8 @@ pub fn run() {
             ai::ai_enable,
             ai::ai_estimate,
             ai::ai_run,
+            ai::ai_texts,
+            ai::ai_coverage,
             ai::ai_review,
             ai::ai_review_run,
             ai::ai_config,

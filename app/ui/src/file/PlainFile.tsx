@@ -1,33 +1,35 @@
-// Outline-tier and text-tier files: the whole file in Monaco, with the file's neighbourhood
-// (what it is for, who uses it, what it depends on), an outline list, and a sentence saying
-// why there are no function cards or stories.
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+// A file whose calls are not followed (configuration, prose, languages without full support):
+// the text on the left, what is known about it on the right.
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FileView } from "../ipc/bindings/FileView";
-import { lineRange, plural } from "../lib/format";
+import { lineRange } from "../lib/format";
+import type { FileAi } from "../lib/aiRuns";
+import { scrollBack, useKeep, type Slot } from "../lib/kept";
 import type { CodeContext } from "../editor/EditorHost";
 import { CodeView } from "../editor/CodeView";
-import { AiMark, Eyebrow, RichText } from "../components/ui";
-import { FileHeader } from "./FileHeader";
-import { AiLine } from "../components/AiLine";
-import type { FileAi } from "../lib/aiRuns";
-import { getPrefs, subscribePrefs } from "../lib/prefs";
+import { SideSplit, useSide } from "../story/SideSplit";
+import { FileAbout } from "./FileAbout";
 import { Neighbourhood } from "./Neighbourhood";
-import { Splitter, initialSplit } from "./Splitter";
 import "./file.css";
 
-export function tierSentence(view: FileView): string {
-  if (view.tier === "outline")
-    return `${view.langLabel} is in the outline tier: Isoline reads its symbols and imports from the grammar's tags query, so there are no function cards and no stories of what its functions call, and links to other files are less certain.`;
-  return `${view.langLabel} is in the text tier: the file is not parsed, so there is no outline and no calls. You get highlighting, search, and the files that import it.`;
+interface Kept {
+  line: number | null;
+  scroll: number;
 }
 
-export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummarize }: { view: FileView; focusLine?: number | null; onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void; ai: FileAi; onOpenAi(): void; onSummarize(): void }) {
-  const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
-  const [reveal, setReveal] = useState<{ line: number; n: number } | null>(focusLine ? { line: focusLine, n: 0 } : null);
-  const [split] = useState(initialSplit);
-  const [why, setWhy] = useState(false);
-  const mainRef = useRef<HTMLDivElement>(null);
+export function PlainFile({ view, slot, focusLine, onOpenFile, ai, onOpenAi, onSummarize }: { view: FileView; slot: Slot; focusLine?: number | null; onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void; ai: FileAi; onOpenAi(): void; onSummarize(): void }) {
+  const kept = slot.kept as Kept | null;
+  const [reveal, setReveal] = useState<{ line: number; n: number } | null>(null);
+  const page = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const side = useSide(page, "isoline.file.side", 40);
   const show = (line: number) => setReveal((r) => ({ line, n: (r?.n ?? 0) + 1 }));
+  useKeep(slot, (): Kept => ({ line: reveal?.line ?? null, scroll: panel.current?.scrollTop ?? 0 }));
+  useEffect(() => {
+    const line = kept ? kept.line : focusLine;
+    if (line) show(line);
+    if (kept) scrollBack(panel.current, kept.scroll);
+  }, [slot.id]);
   const context = useMemo<CodeContext>(
     () => ({
       path: view.path,
@@ -39,59 +41,34 @@ export function PlainFile({ view, focusLine, onOpenFile, ai, onOpenAi, onSummari
     [view],
   );
   return (
-    <div className="workbench plain">
-      <FileHeader view={view} />
-      <div className="main" ref={mainRef} style={{ ["--left" as string]: Math.min(split, 36) + "%" }}>
-        <div className="pane-left">
-          <div className="inner">
-            <section className="overview tier-note">
-              {view.overview && (
-                <p>
-                  <RichText text={view.overview.text} />
-                  <AiMark model={view.overview.model} />
-                </p>
-              )}
-              <AiLine ai={ai} hidden={prefs.aiNoticeHidden} onOpenAi={onOpenAi} onSummarize={onSummarize} />
-              <Eyebrow>{view.tier === "outline" ? "Outline tier" : "Text tier"}</Eyebrow>
-              <p>
-                {view.tier === "outline" ? "No function cards or stories for this language: its calls are not followed." : "This file is not parsed: no outline and no calls."}{" "}
-                <button type="button" className="link-quiet" aria-expanded={why} onClick={() => setWhy(!why)}>
-                  Why ›
-                </button>
-              </p>
-              {why && <p className="muted">{tierSentence(view)}</p>}
-            </section>
-            <Neighbourhood view={view} compact onOpenFile={onOpenFile} onReveal={show} onSymbol={(_, line) => line && show(line)} />
-            {view.tier === "outline" && (
-              <section className="outline-list" aria-label="Outline">
-                <div className="group-h">
-                  <h2>Outline</h2>
-                  <span>{plural(view.outline.length, "symbol")}</span>
-                </div>
-                {view.outline.length ? (
-                  <ul>
-                    {view.outline.map((o) => (
-                      <li key={o.name + o.start} style={{ paddingLeft: o.depth * 18 }}>
-                        <button type="button" className="outline-item" onClick={() => show(o.start)}>
-                          <span className="okind">{o.kind}</span>
-                          <code>{o.name}</code>
-                          <span className="iso-lines">{lineRange(o.start, o.end)}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="muted">The tags query found no symbols in this file.</p>
-                )}
-              </section>
-            )}
-          </div>
-        </div>
-        <Splitter target={mainRef} />
-        <div className="pane-right whole-file">
-          <CodeView key={view.path} path={view.path} fit={false} context={context} stepLine={reveal?.line ?? null} stepNonce={reveal?.n ?? 0} ariaLabel={`${view.name}, whole file`} />
-        </div>
+    <div className={`split ${side.below ? "below" : "beside"}`} ref={page} style={side.style}>
+      <div className="f-main">
+        <CodeView path={view.path} fit={false} context={context} stepLine={reveal?.line ?? null} stepNonce={reveal?.n ?? 0} ariaLabel={`${view.name}, whole file`} />
       </div>
+      <SideSplit side={side} label="Resize the panel" />
+      <aside className="f-side" ref={panel} aria-label="About this file">
+        <div className="side-sec">
+          <FileAbout view={view} ai={ai} onOpenAi={onOpenAi} onSummarize={onSummarize} onReveal={show} />
+          {view.outline.length > 0 && (
+            <section aria-labelledby="ol-h">
+              <h3 id="ol-h">In this file</h3>
+              <ul className="outline">
+                {view.outline.map((o) => (
+                  <li key={o.name + o.start} style={{ paddingLeft: o.depth * 16 }}>
+                    <button type="button" onClick={() => show(o.start)}>
+                      <code>{o.name}</code>
+                      <span className="caption">
+                        {o.kind}, {lineRange(o.start, o.end)}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <Neighbourhood view={view} compact onOpenFile={onOpenFile} onReveal={show} onSymbol={(_, line) => line && show(line)} />
+        </div>
+      </aside>
     </div>
   );
 }

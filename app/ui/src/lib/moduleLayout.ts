@@ -195,7 +195,7 @@ export function layoutModules(map: ModuleMap): ModuleLayout {
   const y = new Float64Array(n);
   const col = new Int32Array(n);
   const columns: ModuleColumn[] = [];
-  const label = (l: number) => (l === maxL && maxL > 0 ? `Depth ${l} · entry points` : l === 0 ? (maxL > 0 ? "Depth 0 · no dependencies" : "Depth 0") : `Depth ${l}`);
+  const label = (l: number) => (maxL === 0 ? "" : l === maxL ? "Entry points" : l === 0 ? "Uses no other group" : "");
   let cx = 0;
   let H = 0;
   cols.forEach((c, ci) => {

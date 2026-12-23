@@ -14,6 +14,7 @@ import "@fontsource/ibm-plex-mono/400-italic.css";
 import "./styles/tokens.css";
 import "./styles/bundle.css";
 import "./styles/app.css";
+import "./styles/shell.css";
 import { App } from "./App";
 
 createRoot(document.getElementById("root")!).render(

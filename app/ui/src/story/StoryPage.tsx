@@ -1,4 +1,4 @@
-// What happens when a function runs: one story, drawn as a sequence, a data flow or an
+// What happens when a function runs (a "story" in the code and the engine): its calls, drawn as a sequence, a data flow or an
 // architecture. The three share the selection, the depth, and everything the reader changed.
 import "./story.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -6,7 +6,10 @@ import { api } from "../ipc/api";
 import type { Diagram } from "../ipc/bindings/Diagram";
 import type { StoryTarget } from "../ipc/bindings/StoryTarget";
 import type { Story } from "../ipc/bindings/Story";
-import { FilePath, Seg } from "../components/ui";
+import { AiMark, RichText, Seg } from "../components/ui";
+import { Icon } from "../components/Icon";
+import { useAiTexts } from "../lib/aiTexts";
+import { useKeep, type Slot } from "../lib/kept";
 import { Menu, type MenuItem } from "../components/Menu";
 import { fmtInt, plural } from "../lib/format";
 import { allPartIds, folderDepthFor, partIdOf, partNames, storeOf, packageOf, eachCall, describePart, type Grouping } from "../lib/storyParts";
@@ -19,15 +22,30 @@ import { graphMermaid, REACH_WORD, sequenceMermaid } from "../lib/storyMermaid";
 import { Sequence, reorder } from "./Sequence";
 import { GraphView } from "./GraphView";
 import { Inspector, type Subject } from "./Inspector";
-import { SaveButton, SavedList } from "./Saved";
+import { SaveButton } from "./Saved";
 import { download, graphFile, NOT_A_RUN, sequenceFile } from "./exportDrawing";
 import { SideSplit, useSide } from "./SideSplit";
 
 export interface StoryPageProps {
+  /** Mounted once for each visit, so this does not change. */
   start: { path: string; unit: string; diagram?: Diagram | null };
+  slot: Slot;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
-  onOpenStory(path: string, unit: string): void;
-  onClose(): void;
+  onOpenFlow(path: string, unit: string): void;
+}
+
+/** The page as it was left. The calls that were opened come with it, so nothing is asked again. */
+interface Kept {
+  data: Loaded | null;
+  u: Undoable;
+  drawing: Drawing;
+  sel: Selection | null;
+  type: string | null;
+  showHidden: boolean;
+  saved: Diagram | null;
+  known: string[];
+  zoom: number | null;
+  scroll: { top: number; left: number };
 }
 
 /** Levels of calls asked for at once, and for a call opened in place. */
@@ -50,7 +68,7 @@ interface Loaded {
   splices: Map<string, Story>;
 }
 
-const GROUP_WORD: Record<Group, string> = { folder: "Folders", file: "Files", class: "Types", function: "Functions" };
+const GROUP_WORD: Record<Group, string> = { folder: "Folder", file: "File", class: "Type", function: "Function" };
 const DRAWINGS: [Drawing, string, string][] = [
   ["sequence", "Sequence", "Who calls whom, in order"],
   ["dataflow", "Data flow", "What is passed, what comes back, and what is reached outside the repo"],
@@ -59,32 +77,26 @@ const DRAWINGS: [Drawing, string, string][] = [
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPageProps) {
-  // A saved diagram can be opened from here, so what is shown can differ from what was asked for.
-  const [at, setAt] = useState(start);
-  const startKey = `${start.path}#${start.unit}#${start.diagram?.id ?? ""}`;
-  const lastStart = useRef(startKey);
-  if (lastStart.current !== startKey) {
-    lastStart.current = startKey;
-    setAt(start);
-  }
-
-  const [data, setData] = useState<Loaded | null>(null);
+export function StoryPage({ start: at, slot, onOpenFile, onOpenFlow }: StoryPageProps) {
+  const [was] = useState(() => slot.kept as Kept | null);
+  const [data, setData] = useState<Loaded | null>(was?.data ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [u, setU] = useState<Undoable>(() => startUndo(NO_CHOICES));
-  const [drawing, setDrawing] = useState<Drawing>(start.diagram?.kind ?? "sequence");
-  const [sel, setSel] = useState<Selection | null>(null);
-  const [showHidden, setShowHidden] = useState(false);
-  const [type, setType] = useState<string | null>(null);
+  const [u, setU] = useState<Undoable>(() => was?.u ?? startUndo(NO_CHOICES));
+  const [drawing, setDrawing] = useState<Drawing>(was?.drawing ?? at.diagram?.kind ?? "sequence");
+  const [sel, setSel] = useState<Selection | null>(was?.sel ?? null);
+  const [showHidden, setShowHidden] = useState(was?.showHidden ?? false);
+  const [type, setType] = useState<string | null>(was?.type ?? null);
+  const [zoom, setZoom] = useState<number | null>(was?.zoom ?? null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [saved, setSaved] = useState<Diagram | null>(start.diagram ?? null);
-  const [savedList, setSavedList] = useState<Diagram[]>([]);
+  const [saved, setSaved] = useState<Diagram | null>(was ? was.saved : (at.diagram ?? null));
   const [stale, setStale] = useState(false);
-  const known = useRef<string[]>([]);
+  const known = useRef<string[]>(was?.known ?? []);
   const page = useRef<HTMLElement>(null);
   const side = useSide(page);
   const run = useRef(0);
+  const scroller = () => page.current?.querySelector(".sq, .sg");
+  useKeep(slot, (): Kept => ({ data, u, drawing, sel, type, showHidden, saved, known: known.current, zoom, scroll: { top: scroller()?.scrollTop ?? 0, left: scroller()?.scrollLeft ?? 0 } }));
 
   // ---------- loading ----------
   const load = useCallback(async (path: string, unit: string, state: string | null, fresh: boolean) => {
@@ -135,13 +147,18 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
   }, []);
 
   useEffect(() => {
-    setSaved(at.diagram ?? null);
-    if (at.diagram) setDrawing(at.diagram.kind);
-    void load(at.path, at.unit, at.diagram?.state ?? null, true);
-  }, [at, load]);
-  useEffect(() => {
-    api.diagrams().then(setSavedList, () => {});
-  }, []);
+    if (!was?.data) return void load(at.path, at.unit, at.diagram?.state ?? null, true);
+    // Shown as it was left. Has the code changed since?
+    const before = JSON.stringify(was.data.story);
+    let gone = false;
+    api.getStory(at.path, at.unit, DEPTH).then(
+      (now) => !gone && JSON.stringify(now) !== before && setStale(true),
+      () => {},
+    );
+    return () => {
+      gone = true;
+    };
+  }, [load]);
 
   // The base tree decides how folders are cut, so opening a call never renames the columns.
   const base = useMemo(() => (data ? buildTree(data.story) : null), [data?.story]);
@@ -275,6 +292,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
   /** A call picked in one drawing stays picked in the next, without the rest stepping back. */
   const switchDrawing = useCallback((d: Drawing) => {
     setDrawing(d);
+    setZoom(null);
     setSel((s) => (s?.t === "row" && s.focus ? { t: "row", id: s.id } : s));
   }, []);
   // Esc lets go of the selection wherever the keyboard is on the page. Menus and popovers take
@@ -342,23 +360,15 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     if (!pinned) return;
     const d: Diagram = { id: saved && !asNew ? saved.id : crypto.randomUUID(), title, kind: drawing, path: at.path, unit: at.unit, state: encodeChoices(pinned), updatedAt: Math.floor(Date.now() / 1000) };
     try {
-      setSavedList(await api.saveDiagram(d));
+      await api.saveDiagram(d);
       setSaved(d);
     } catch (e) {
       setNotice(`Could not save the diagram: ${message(e)}`);
     }
   };
-  const remove = async (id: string) => {
-    try {
-      setSavedList(await api.deleteDiagram(id));
-      if (saved?.id === id) setSaved(null);
-    } catch (e) {
-      setNotice(`Could not delete the diagram: ${message(e)}`);
-    }
-  };
   const dirty = !!saved && !!pinned && (saved.state !== encodeChoices(pinned) || saved.kind !== drawing);
 
-  const title = saved?.title ?? `${rootName}: ${DRAWINGS.find((d) => d[0] === drawing)![1].toLowerCase()}`;
+  const title = saved?.title ?? `${rootName}, ${DRAWINGS.find((d) => d[0] === drawing)![1].toLowerCase()}`;
   const mermaid = () => {
     const caption = `${title}. ${NOT_A_RUN}`;
     return kind ? graphMermaid(build(page.current?.querySelector(".sg")?.clientWidth ?? 900), kind, name, caption) : sequenceMermaid(seq!, name, caption);
@@ -397,16 +407,21 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     return { t: "call", call: tree.root, calls: [tree.root], rowId: ROOT, openable: false, open: true };
   }, [tree, sel, selRow, selCalls, seq, seen, rootId, c.foldedParts, c.hiddenParts, drawing]);
 
+  // What a model wrote about the start and about the step that is selected.
+  const stepTarget = subject?.t === "call" ? subject.call.target : null;
+  const texts = useAiTexts(useMemo(() => (data ? [at.path, stepTarget?.path ?? at.path] : []), [data, at.path, stepTarget?.path]));
+
   const hiddenCount = c.hidden.length + c.hiddenParts.length;
   const facts = useMemo(() => (tree ? reach(tree) : null), [tree]);
   const root = data?.story.root;
+  const says = root && !root.doc ? texts.fn(at.path, root.name) : null;
   const steps = rows.filter((r) => r.k === "call" || r.k === "self" || r.k === "lost" || r.k === "steps").length;
 
   if (error)
     return (
       <section className="story" ref={page}>
         <div className="st-empty">
-          <h1 className="display-heading">Could not draw {at.unit}</h1>
+          <h2 className="page-h">Could not draw {at.unit}</h2>
           <p>{error}</p>
           <div className="row-btns">
             <button type="button" className="iso-btn" onClick={() => void load(at.path, at.unit, at.diagram?.state ?? null, true)}>
@@ -414,9 +429,6 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
             </button>
             <button type="button" className="iso-btn" onClick={() => onOpenFile(at.path, { symbol: at.unit })}>
               Open the file
-            </button>
-            <button type="button" className="iso-btn quiet" onClick={onClose}>
-              Close
             </button>
           </div>
         </div>
@@ -428,82 +440,62 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
     doEdit({ t: "group", drawing, group: g });
   };
   const groupNow = grouping?.group ?? "file";
+  const groups = (["folder", "file", "class", "function"] as const).filter((g) => drawing !== "architecture" || g !== "function");
   const viewItems: MenuItem[] = [
+    { kind: "label", label: drawing === "sequence" ? "A column for each" : "A box for each" },
+    ...groups.map((g): MenuItem => ({ kind: "radio", label: g === "class" ? "Type, or file where there is none" : GROUP_WORD[g], checked: groupNow === g, onSelect: () => setGroup(g) })),
+    { kind: "sep" },
+    { kind: "toggle", label: "Every call, also the small ones", checked: c.all, onSelect: () => doEdit({ t: "all", on: !c.all }) },
+    // With only the calls that matter on screen, the rest is folded already.
+    ...(c.all ? ([{ kind: "toggle", label: "Fold internal steps", checked: !!view?.foldSteps, onSelect: () => doEdit({ t: "foldSteps", on: !view?.foldSteps }) }] satisfies MenuItem[]) : []),
+    { kind: "sep" },
     { kind: "label", label: "Packages" },
     { kind: "radio", label: "Each on its own, while they fit", checked: c.packages === "auto", onSelect: () => doEdit({ t: "packages", packages: "auto" }) },
     { kind: "radio", label: "Always each on its own", checked: c.packages === "each", onSelect: () => doEdit({ t: "packages", packages: "each" }) },
     { kind: "radio", label: "All together", checked: c.packages === "together", onSelect: () => doEdit({ t: "packages", packages: "together" }) },
     { kind: "radio", label: "Leave out", checked: c.packages === "none", onSelect: () => doEdit({ t: "packages", packages: "none" }) },
-    // With only the calls that matter on screen, the rest is folded already.
-    ...(c.all ? ([{ kind: "sep" }, { kind: "toggle", label: "Fold internal steps", checked: !!view?.foldSteps, onSelect: () => doEdit({ t: "foldSteps", on: !view?.foldSteps }) }] satisfies MenuItem[]) : []),
   ];
 
   return (
-    <section className="story" ref={page} aria-label={`Story of ${at.unit}`}>
+    <section className="story" ref={page} aria-label={`What happens when ${at.unit} runs`}>
       <header className="st-head">
         <div className="st-title">
-          <h1>
-            <code>{rootName}</code>
-          </h1>
-          <button type="button" className="filelink" onClick={() => onOpenFile(at.path, { line: root?.start, symbol: at.unit })}>
-            <FilePath path={at.path} />
-          </button>
-          <span className="st-spring" />
-          <SavedList list={savedList} current={saved?.id ?? null} onOpen={(d) => setAt({ path: d.path, unit: d.unit, diagram: d })} onDelete={(id) => void remove(id)} />
-          <SaveButton saved={saved} dirty={dirty} disabled={!data} title={title} onSave={save} />
-          <Menu
-            label="Copy"
-            ariaLabel="Copy or save the drawing"
-            items={[
-              { kind: "action", label: "Copy as Mermaid", onSelect: () => void copy("Mermaid", mermaid()) },
-              { kind: "action", label: "Copy as SVG", onSelect: () => void copy("SVG", svg()) },
-              { kind: "action", label: "Save as an SVG file", onSelect: () => download(`${rootName.replace(/[^\w.-]+/g, "-")}-${drawing}.svg`, svg()) },
-            ]}
-          />
-          <button type="button" className="iso-btn quiet" onClick={onClose}>
-            Close
-          </button>
+          <h2 className="page-h">
+            What happens when <code>{rootName}</code> runs
+          </h2>
+          {(root?.doc || says || facts) && (
+            <p className="st-sum">
+              {root?.doc ? (
+                firstSentence(root.doc)
+              ) : (
+                says && (
+                  <>
+                    <AiMark model={says.model} />
+                    <RichText text={firstSentence(says.text) ?? says.text} />
+                  </>
+                )
+              )}{" "}
+              {facts && <span className="muted">{facts}</span>}
+            </p>
+          )}
         </div>
-        {(root?.doc || facts) && (
-          <p className="st-sum">
-            {firstSentence(root?.doc)} {facts && <span className="muted">{facts}</span>}
-          </p>
-        )}
         <div className="st-tools">
           <Seg label="Drawing" value={drawing} onChange={switchDrawing} options={DRAWINGS} />
-          <Menu
-            align="left"
-            ariaLabel={`${drawing === "sequence" ? "Columns" : "Boxes"} are ${GROUP_WORD[groupNow].toLowerCase()}`}
-            label={
-              <>
-                <span className="muted">{drawing === "sequence" ? "Columns" : "Boxes"}</span> {GROUP_WORD[groupNow].toLowerCase()}
-              </>
-            }
-            items={(["folder", "file", "class", "function"] as const).filter((g) => drawing !== "architecture" || g !== "function").map((g) => ({ kind: "radio" as const, label: g === "class" ? "Types, and files for the rest" : GROUP_WORD[g], checked: groupNow === g, onSelect: () => setGroup(g) }))}
-          />
           <span className="st-levels">
-            <span className="caption">Levels</span>
-            <Seg label="Levels of calls opened" value={String(levels)} onChange={(v) => doEdit({ t: "levels", drawing, levels: Number(v) })} options={Array.from({ length: Math.max(DEPTH, levels) }, (_, i) => [String(i + 1), String(i + 1), i === 0 ? "Only what the start calls itself" : `Open ${plural(i, "level")} of calls inside`])} />
+            <span className="caption">Depth</span>
+            <Seg label="How many calls deep" value={String(levels)} onChange={(v) => doEdit({ t: "levels", drawing, levels: Number(v) })} options={Array.from({ length: Math.max(DEPTH, levels) }, (_, i) => [String(i + 1), String(i + 1), i === 0 ? "Only what the start calls itself" : `Also what those call, ${plural(i, "level")} more`])} />
           </span>
-          <span className="st-levels">
-            <span className="caption">Calls</span>
-            <Seg
-              label="Which calls are shown"
-              value={c.all ? "all" : "main"}
-              onChange={(v) => doEdit({ t: "all", on: v === "all" })}
-              options={[
-                ["main", "Main", "The calls that matter most in each function. The others are folded where they are, with a count."],
-                ["all", "All", "Every call"],
-              ]}
-            />
-          </span>
-          <Menu align="left" label="Show" ariaLabel="What to show" items={viewItems} />
-          <button type="button" className="iso-btn quiet" disabled={!u.past.length} onClick={() => setU(undo)} title="Undo (⌘Z)">
-            Undo
-          </button>
-          <button type="button" className="iso-btn quiet" disabled={!u.future.length} onClick={() => setU(redo)} title="Redo (⇧⌘Z)">
-            Redo
-          </button>
+          <Menu align="left" label="View" ariaLabel="What the drawing shows" items={viewItems} />
+          {(u.past.length > 0 || u.future.length > 0) && (
+            <span className="st-undo">
+              <button type="button" className="icon-btn" disabled={!u.past.length} onClick={() => setU(undo)} aria-label="Undo" title="Undo (⌘Z)">
+                <Icon name="undo" />
+              </button>
+              <button type="button" className="icon-btn" disabled={!u.future.length} onClick={() => setU(redo)} aria-label="Redo" title="Redo (⇧⌘Z)">
+                <Icon name="redo" />
+              </button>
+            </span>
+          )}
           {hiddenCount > 0 && (
             <>
               <button type="button" className="iso-btn" aria-pressed={showHidden} onClick={() => setShowHidden(!showHidden)}>
@@ -516,9 +508,20 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
               )}
             </>
           )}
+          <span className="st-spring" />
+          <SaveButton saved={saved} dirty={dirty} disabled={!data} title={title} onSave={save} />
+          <Menu
+            label="Export"
+            ariaLabel="Copy the drawing or save it as a file"
+            items={[
+              { kind: "action", label: "Copy as Mermaid", onSelect: () => void copy("Mermaid", mermaid()) },
+              { kind: "action", label: "Copy as SVG", onSelect: () => void copy("SVG", svg()) },
+              { kind: "action", label: "Save as an SVG file", onSelect: () => download(`${rootName.replace(/[^\w.-]+/g, "-")}-${drawing}.svg`, svg()) },
+            ]}
+          />
           {!side.open && (
-            <button type="button" className="iso-btn quiet st-code-btn" onClick={side.show}>
-              Code
+            <button type="button" className="iso-btn" onClick={side.show}>
+              Show details
             </button>
           )}
         </div>
@@ -549,7 +552,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
           )}
         </div>
       )}
-      <div className={`st-main${side.open ? (side.below ? " below" : " beside") : ""}`} style={side.style}>
+      <div className={`split${side.open ? (side.below ? " below" : " beside") : ""}`} style={side.style}>
         <div className="st-drawing">
           {!data || !seq || !tree ? (
             <div className="st-empty muted" aria-busy="true">
@@ -557,15 +560,17 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
             </div>
           ) : steps === 0 && !hiddenCount ? (
             <div className="st-empty">
-              <h2 className="display-heading">No calls to draw</h2>
+              <h2 className="page-h">No calls to draw</h2>
               <p>
                 <code>{rootName}</code> calls nothing that the index can see{data.story.hidden ? `, only ${plural(data.story.hidden, "built-in function")}` : ""}. Its code is beside this.
               </p>
+              <OtherFlows path={at.path} not={at.unit} onOpenFlow={onOpenFlow} />
             </div>
           ) : kind ? (
-            <GraphView kind={kind} build={build} name={name} rootId={rootId} litLink={litLink} litNode={litNode} dim={wide} onNode={(n) => selectPart(n.id)} onLink={(l) => (setType(null), setSel(l.calls.length === 1 ? { t: "row", id: l.calls[0].key, focus: true } : { t: "link", from: l.from, to: l.to, keys: l.calls.map((x) => x.key), drawing }), side.show())} onClear={clear} />
+            <GraphView key={kind} startAt={was?.drawing === kind ? was.scroll : null} zoom={zoom} onZoom={setZoom} kind={kind} build={build} name={name} rootId={rootId} litLink={litLink} litNode={litNode} dim={wide} onNode={(n) => selectPart(n.id)} onLink={(l) => (setType(null), setSel(l.calls.length === 1 ? { t: "row", id: l.calls[0].key, focus: true } : { t: "link", from: l.from, to: l.to, keys: l.calls.map((x) => x.key), drawing }), side.show())} onClear={clear} />
           ) : (
             <Sequence
+              startAt={was?.drawing === "sequence" ? was.scroll : null}
               seq={seq}
               name={name}
               current={selRow?.id ?? null}
@@ -595,9 +600,10 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
         </div>
         {side.open && subject && (
           <>
-            <SideSplit side={side} />
+            <SideSplit side={side} canHide />
             <Inspector
               subject={subject}
+              says={stepTarget ? texts.fn(stepTarget.path, stepTarget.name) : null}
               name={name}
               renamed={c.names}
               notes={c.notes}
@@ -605,7 +611,7 @@ export function StoryPage({ start, onOpenFile, onOpenStory, onClose }: StoryPage
               type={type}
               onType={setType}
               onOpenFile={onOpenFile}
-              onOpenStory={onOpenStory}
+              onOpenFlow={onOpenFlow}
               onToggle={(id, open) => void toggle(id, open)}
               onHide={setHide}
               onHidePart={(id, hide) => {
@@ -710,5 +716,35 @@ function LeftOut({ tree, counts: n, drawing, onAll }: { tree: StoryTree; counts:
         </>
       )}
     </span>
+  );
+}
+
+/** The way on from a function without calls: the others in its file that do more. */
+function OtherFlows({ path, not, onOpenFlow }: { path: string; not: string; onOpenFlow: StoryPageProps["onOpenFlow"] }) {
+  const [list, setList] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    api.getFileView(path).then(
+      (v) => {
+        const calls = (f: (typeof v.functions)[number]) => (f.story ? f.story.here + f.story.elsewhere : 0);
+        const best = v.functions.filter((f) => f.unit && f.unit !== not && !f.test && calls(f) > 0).sort((a, b) => calls(b) - calls(a));
+        if (live) setList([...new Set(best.map((f) => f.unit!))].slice(0, 6));
+      },
+      () => {},
+    );
+    return () => void (live = false);
+  }, [path, not]);
+  if (!list.length) return null;
+  return (
+    <>
+      <h3>Others in this file that do more</h3>
+      <div className="chips">
+        {list.map((u) => (
+          <button key={u} type="button" className="iso-chip" onClick={() => onOpenFlow(path, u)}>
+            {u}
+          </button>
+        ))}
+      </div>
+    </>
   );
 }

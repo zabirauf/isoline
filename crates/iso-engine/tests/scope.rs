@@ -562,6 +562,25 @@ fn entry_points_start_with_programs() {
 }
 
 #[test]
+fn a_component_that_only_renders_is_not_a_start() {
+    let r = repo(&[
+        (
+            "src/main.ts",
+            "import { go } from './go';\nexport function main() { go(); }\nmain();\n",
+        ),
+        ("src/go.ts", "export function go() { return 1; }\n"),
+        (
+            "ui/index.tsx",
+            "import { App } from './App';\nrender(<App />);\n",
+        ),
+        ("ui/App.tsx", "export function App() { return <main />; }\n"),
+    ]);
+    let e = r.engine.entry_points("", 10).unwrap();
+    assert!(e.iter().any(|e| e.unit == "main"), "{e:?}");
+    assert!(e.iter().all(|e| e.unit != "App"), "{e:?}");
+}
+
+#[test]
 fn a_library_shows_what_others_call_and_does_not_call_it_a_start() {
     let r = repo(&[
         (

@@ -2356,6 +2356,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossbeam-channel",
+ "iso-ai",
  "iso-core",
  "iso-engine",
  "iso-index",

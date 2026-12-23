@@ -409,7 +409,7 @@ function SymbolBody({ s, onNest, onPin }: { s: SymbolPeek; onNest(s: SymbolPeek)
         )}
         {t.origin !== "builtin" && t.origin !== "external" && s.onGoTo && (
           <button type="button" className="iso-btn-drill" onClick={() => s.onGoTo!(s.name, t)}>
-            Open ›
+            Go to it
           </button>
         )}
       </div>

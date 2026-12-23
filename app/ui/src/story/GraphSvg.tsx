@@ -112,10 +112,10 @@ function Node({ n, p }: { n: GNode; p: GraphDrawProps }) {
   return (
     <g data-node={n.id} className="sg-node" opacity={fade(p, lit, n.ghost)}>
       {n.kind === "store" && (n.store === "files" || n.store === "database") ? (
-        // A store, as data-flow diagrams draw it: open on the right.
+        // A store: a second line on its left, like a drawer.
         <>
           <rect x={n.x} y={n.y} width={n.w} height={n.h} fill={fill} />
-          <path d={`M${n.x + n.w} ${n.y}H${n.x}V${n.y + n.h}H${n.x + n.w}M${n.x + 6} ${n.y}V${n.y + n.h}`} fill="none" stroke={stroke} strokeWidth={sw} />
+          <path d={`M${n.x + n.w} ${n.y}H${n.x}V${n.y + n.h}H${n.x + n.w}ZM${n.x + 6} ${n.y}V${n.y + n.h}`} fill="none" stroke={stroke} strokeWidth={sw} />
         </>
       ) : (
         <rect x={n.x} y={n.y} width={n.w} height={n.h} rx={round} fill={fill} stroke={stroke} strokeWidth={sw} strokeDasharray={n.kind === "package" ? "4 3" : undefined} />

@@ -61,7 +61,7 @@ describe("module map layout", () => {
     const config = L.index.get("config")!;
     expect(L.x[cli]).toBeLessThan(L.x[gateway]);
     expect(L.x[gateway]).toBeLessThan(L.x[config]);
-    expect(L.columns[0].label).toMatch(/entry points/);
+    expect(L.columns[0].label).toMatch(/Entry points/);
     for (let i = 1; i < L.columns.length; i++) expect(L.columns[i].x).toBeGreaterThan(L.columns[i - 1].x + L.columns[i - 1].w);
   });
 

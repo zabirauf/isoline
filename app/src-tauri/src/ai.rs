@@ -342,6 +342,23 @@ pub async fn ai_estimate(
     blocking(move || eng.ai_estimate(&ai, scope, path.as_deref())).await
 }
 
+/// Stored text about these files. Never calls a model.
+#[tauri::command]
+pub async fn ai_texts(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> CmdResult<Vec<AiFileTexts>> {
+    let eng = crate::engine(&state)?;
+    blocking(move || eng.ai_texts(&paths)).await
+}
+
+/// How much of the repo has stored text. Never calls a model.
+#[tauri::command]
+pub async fn ai_coverage(state: State<'_, AppState>) -> CmdResult<AiCoverage> {
+    let eng = crate::engine(&state)?;
+    blocking(move || eng.ai_coverage()).await
+}
+
 /// The cached AI review of a comparison (the payload `compare` returned), else its cost.
 #[tauri::command]
 pub async fn ai_review(
@@ -392,30 +409,7 @@ pub async fn ai_run(
             let _ = h.emit("ai_progress", p.to_ipc(job_id));
         });
         // One event per job, after every pass: per-pass progress also says "finished".
-        let done = match &res {
-            Ok(rep) => {
-                let l = &rep.leaf;
-                let cost = l.cost_usd
-                    + rep.cluster.as_ref().map_or(0.0, |c| c.run.cost_usd)
-                    + rep.repo.as_ref().map_or(0.0, |r| r.run.cost_usd);
-                let error = if l.stopped_by_budget {
-                    Some("Stopped at the budget.".to_string())
-                } else if l.stored == 0 && l.failed > 0 {
-                    Some(format!(
-                        "No summary could be used: {}",
-                        l.errors
-                            .first()
-                            .map_or("no reason given", |e| e.message.as_str())
-                    ))
-                } else {
-                    None
-                };
-                serde_json::json!({ "jobId": job_id, "stored": l.stored, "failed": l.failed, "costUsd": cost, "error": error })
-            }
-            Err(e) => {
-                serde_json::json!({ "jobId": job_id, "stored": 0, "failed": 0, "costUsd": 0.0, "error": format!("{e:#}") })
-            }
-        };
+        let done = iso_engine::job_done(job_id, &res);
         match res {
             Ok(rep) => {
                 for p in &rep.leaf.updated_paths {

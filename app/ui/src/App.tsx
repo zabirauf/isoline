@@ -1,54 +1,53 @@
-// App shell: top bar, source-tree sidebar and the main area (start screen, repo overview, or a
-// file). Holds the repo-level state and listens to the backend's events.
-import { useAiRuns } from "./lib/aiRuns";
-import { getPrefs, setPrefs, subscribePrefs } from "./lib/prefs";
-import { recordEvent } from "./lib/devlog";
-import { SettingsDialog } from "./components/SettingsDialog";
-import { DevPanel } from "./components/DevPanel";
-import { TerminalPanel } from "./components/TerminalPanel";
+// App shell: the bar, the trail, the file tree and the page. Holds the repo-level state, listens
+// to the backend's events, and keeps the history: every page change goes through `go`, which
+// asks the page being left how it looks, so that Back shows it that way again.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { AiCoverage } from "./ipc/bindings/AiCoverage";
+import type { AiScope } from "./ipc/bindings/AiScope";
 import type { AiStatus } from "./ipc/bindings/AiStatus";
 import type { Architecture } from "./ipc/bindings/Architecture";
+import type { Diagram } from "./ipc/bindings/Diagram";
 import type { FileView } from "./ipc/bindings/FileView";
+import type { GitStatus } from "./ipc/bindings/GitStatus";
 import type { IndexProgress } from "./ipc/bindings/IndexProgress";
-import type { JobsState } from "./ipc/bindings/JobsState";
 import type { ModuleMap } from "./ipc/bindings/ModuleMap";
 import type { RepoSummary } from "./ipc/bindings/RepoSummary";
-import type { SearchHit } from "./ipc/bindings/SearchHit";
 import type { TreeNode } from "./ipc/bindings/TreeNode";
-import type { GitStatus } from "./ipc/bindings/GitStatus";
 import { api, backend, invalidate, EVENT_NAMES } from "./ipc/api";
-import { fmtInt, fmtMs, num, plural } from "./lib/format";
+import { useAiRuns } from "./lib/aiRuns";
+import { forgetAiTexts } from "./lib/aiTexts";
+import { recordEvent } from "./lib/devlog";
+import { areaOf, current, describe, refine, samePlace, startHistory, trail, travel, visit, type History, type Place } from "./lib/history";
+import type { Slot } from "./lib/kept";
+import { getPrefs, setPrefs, subscribePrefs } from "./lib/prefs";
 import { applyThemeChoice, loadThemeChoice, type ThemeChoice } from "./lib/theme";
-import { Sidebar } from "./components/Sidebar";
-import { SearchBox } from "./components/SearchBox";
-import { AiPanel } from "./components/AiPanel";
-import { RepoOverview } from "./components/RepoOverview";
-import { StartScreen } from "./components/StartScreen";
-import { Seg } from "./components/ui";
-import { Menu } from "./components/Menu";
+import { AiPanel, type AiAsk } from "./components/AiPanel";
 import { BranchMenu } from "./components/BranchMenu";
-import { CompareView, type CompareRequest } from "./compare/CompareView";
+import { DevPanel } from "./components/DevPanel";
+import { Icon } from "./components/Icon";
 import { PeekProvider, usePeek } from "./components/Peek";
-import { Workbench, type WorkbenchLocation } from "./file/Workbench";
-import { PlainFile } from "./file/PlainFile";
-import { describe, EMPTY_HISTORY, goBack as historyBack, goForward as historyForward, pageLocation, push, samePage, type History, type Location, type Page } from "./lib/history";
-import { ArchitecturePanel } from "./components/ArchitecturePanel";
+import { RepoOverview } from "./components/RepoOverview";
+import { SearchBox, type Recent } from "./components/SearchBox";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { Sidebar } from "./components/Sidebar";
+import { StartScreen } from "./components/StartScreen";
+import { TerminalPanel } from "./components/TerminalPanel";
+import { HelpMenu, Indexing, MoreMenu, Places, RepoMenu } from "./shell/Bar";
+import { Guide } from "./shell/Guide";
+import { Keys } from "./shell/Keys";
+import { Trail } from "./shell/Trail";
 import { MapPage } from "./map/MapPage";
+import { Workbench } from "./file/Workbench";
+import { PlainFile } from "./file/PlainFile";
+import { FlowsPage } from "./story/FlowsPage";
 import { StoryPage } from "./story/StoryPage";
 import { PathPage } from "./story/PathPage";
-import type { Diagram } from "./ipc/bindings/Diagram";
+import { CompareView, type CompareRequest } from "./compare/CompareView";
 
-const MAP_ROOT: Page = { kind: "map", path: "" };
-
-interface OpenFile {
-  path: string;
-  symbol: string | null;
-  line: number | null;
-  nonce: number;
-  /** Selection and scroll to restore (Back, Forward). */
-  restore?: WorkbenchLocation | null;
-}
+const ROOT: Place = { kind: "map", path: "" };
+const TYPING = "input, textarea, select, .monaco-editor, [contenteditable='true'], .term-panel";
+/** Places offered by the empty search box. */
+const RECENT_MAX = 8;
 
 export function App() {
   return (
@@ -70,7 +69,7 @@ function useCmdHold() {
     };
     const light = () => {
       clear();
-      lit = under?.closest(".pane-left, .pane-right, .iso-peek, .repo-page, .sidebar") ?? null;
+      lit = under?.closest(".f-main, .f-side, .iso-peek, .repo-page, .sidebar") ?? null;
       lit?.classList.add("cmd-links");
     };
     const onMove = (e: PointerEvent) => {
@@ -106,7 +105,7 @@ function treeHas(tree: TreeNode, path: string): boolean {
   return !n.isDir;
 }
 
-const PHASE_TEXT = { walk: "walking", parse: "parsing", resolve: "resolving imports", graph: "building the graph", done: "done" } as const;
+const MAC = navigator.platform.includes("Mac");
 
 function Shell() {
   const [repo, setRepo] = useState<RepoSummary | null>(null);
@@ -114,21 +113,96 @@ function Shell() {
   const [moduleMap, setModuleMap] = useState<ModuleMap | null>(null);
   const [architecture, setArchitecture] = useState<Architecture | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
-  const [file, setFile] = useState<OpenFile | null>(null);
-  // What the main area shows. `file` stays set behind other pages, so the tree keeps its place.
-  const [page, setPageState] = useState<Page>(MAP_ROOT);
-  const pageRef = useRef(page);
-  const setPage = useCallback((p: Page) => {
-    pageRef.current = p;
-    setPageState(p);
-  }, []);
-  const [diagrams, setDiagrams] = useState<Diagram[]>([]);
+  const [progress, setProgress] = useState<IndexProgress | null>(null);
+  const [git, setGit] = useState<GitStatus | null>(null);
+  const [mode, setMode] = useState<"tauri" | "mock" | "http" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [theme, setTheme] = useState<ThemeChoice>(loadThemeChoice);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [guide, setGuide] = useState(false);
+  const [ai, setAi] = useState<AiStatus | null>(null);
+  const [coverage, setCoverage] = useState<AiCoverage | null>(null);
+  const [ask, setAsk] = useState<AiAsk>({ n: 0 });
   const [view, setView] = useState<FileView | null>(null);
   const [viewError, setViewError] = useState<string | null>(null);
-  const [history, setHistory] = useState<History>(EMPTY_HISTORY);
-  const [aiOpen, setAiOpen] = useState(0);
-  const [themeOpen, setThemeOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [compareReq, setCompareReq] = useState<CompareRequest | null>(null);
+  const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
+  const peek = usePeek();
+  useCmdHold();
+  useEffect(() => applyThemeChoice(theme), [theme]);
+
+  // ---------- where the reader is ----------
+  const [history, setHistory] = useState<History>(() => startHistory(ROOT));
+  const now = useRef(history);
+  /** Reads how the page on screen looks, for the history entry it leaves behind. */
+  const looks = useRef<(() => unknown) | null>(null);
+  const keep = useCallback((get: (() => unknown) | null) => void (looks.current = get), []);
+  const commit = useCallback(
+    (h: History) => {
+      if (h === now.current) return;
+      now.current = h;
+      setHistory(h);
+      peek.close();
+    },
+    [peek],
+  );
+  const view0 = () => looks.current?.() ?? null;
+  /** Counts the times the place on screen was asked for again: it is shown afresh then. */
+  const [nudge, setNudge] = useState(0);
+  const go = useCallback(
+    (p: Place) => {
+      if (samePlace(p, current(now.current).place)) setNudge((n) => n + 1);
+      else commit(visit(now.current, p, view0()));
+    },
+    [commit],
+  );
+  const jump = useCallback(
+    (steps: number) => {
+      const h = travel(now.current, steps, view0());
+      if (h) commit(h);
+    },
+    [commit],
+  );
+  const rename = useCallback((p: Place) => commit(refine(now.current, p)), [commit]);
+  const entry = current(history);
+  const place = entry.place;
+  const slot = useMemo((): Slot => ({ id: entry.id, kept: entry.view, keep }), [entry.id, keep]);
+
+  const openMap = useCallback((path: string) => go({ kind: "map", path }), [go]);
+  const openFile = useCallback((path: string, opts?: { line?: number | null; symbol?: string | null }) => go({ kind: "file", path, symbol: opts?.symbol ?? null, line: opts?.line ?? null }), [go]);
+  const openFlow = useCallback((path: string, unit: string, diagram?: Diagram) => go({ kind: "flow", path, unit, diagram }), [go]);
+  const openConnect = useCallback((from: string, to: string) => go({ kind: "connect", from, to }), [go]);
+  const openFlows = useCallback(() => go({ kind: "flows" }), [go]);
+  const openAbout = useCallback(() => go({ kind: "about" }), [go]);
+  const openChanges = useCallback(
+    (sides?: { base: string | null; head: string | null }) => {
+      setCompareReq((r) => (r && !sides ? r : { base: sides?.base ?? null, head: sides?.head ?? null, nonce: (r?.nonce ?? 0) + 1 }));
+      go({ kind: "changes" });
+    },
+    [go],
+  );
+  /** A step of the trail. A folder that holds one folder shows that one, so a step up can lead
+      to the level already on screen: then the next one up is meant. */
+  const climb = useCallback(
+    async (to: Place) => {
+      const at = current(now.current).place;
+      if (to.kind !== "map" || at.kind !== "map") return go(to);
+      for (let path = to.path; ; path = path.slice(0, Math.max(0, path.lastIndexOf("/")))) {
+        const v = await api.getScope(path, []).catch(() => null);
+        if (v?.path !== at.path) return openMap(path);
+        if (!path) return;
+      }
+    },
+    [go, openMap],
+  );
+  const up = useCallback(() => {
+    const steps = trail(current(now.current).place, "").filter((c) => c.to);
+    if (steps.length) void climb(steps[steps.length - 1].to!);
+  }, [climb]);
+
+  // ---------- the terminal ----------
   // Bumped to give the terminal the keyboard (Ctrl+` with the panel open but not focused).
   const [termFocus, setTermFocus] = useState(0);
   const hideTerminal = useCallback(() => setPrefs({ termOpen: false }), []);
@@ -140,47 +214,24 @@ function Shell() {
     } else if (fromKey && !inTerm) setTermFocus((n) => n + 1);
     else setPrefs({ termOpen: false });
   }, []);
-  const locationOf = useRef<(() => WorkbenchLocation) | null>(null);
-  const pickRepoRef = useRef<() => Promise<void>>(async () => {});
-  const peek = usePeek();
-  useCmdHold();
-  const [progress, setProgress] = useState<IndexProgress | null>(null);
-  const [jobs, setJobs] = useState<JobsState | null>(null);
-  const [ai, setAi] = useState<AiStatus | null>(null);
-  const [sidebar, setSidebar] = useState(true);
-  const [theme, setTheme] = useState<ThemeChoice>(loadThemeChoice);
-  const [busy, setBusy] = useState(false);
-  const [openError, setOpenError] = useState<string | null>(null);
-  const [mode, setMode] = useState<"tauri" | "mock" | "http" | null>(null);
-  const [git, setGit] = useState<GitStatus | null>(null);
-  const [compareReq, setCompareReq] = useState<CompareRequest | null>(null);
-  const [compareOn, setCompareOnState] = useState(false);
-  const compareRef = useRef(false);
-  const setCompareOn = useCallback((on: boolean) => {
-    compareRef.current = on;
-    setCompareOnState(on);
-  }, []);
-  const fileRef = useRef<OpenFile | null>(null);
-  fileRef.current = file;
+
+  // ---------- the repo ----------
   const repoRef = useRef<RepoSummary | null>(null);
   repoRef.current = repo;
   /** The first parse progress after opening a repo also refetches the tree (in case tree_changed was missed). */
   const treeWanted = useRef(false);
-
-  useEffect(() => applyThemeChoice(theme), [theme]);
-
+  const openPath = () => {
+    const p = current(now.current).place;
+    return p.kind === "file" ? p.path : null;
+  };
   const refreshTree = useCallback(() => {
     void api.getTree().then((t) => {
       setTree(t);
-      // A branch switch (or a delete) took the open file away: back to the overview.
-      const open = fileRef.current?.path;
-      if (open && t.children.length > 0 && !treeHas(t, open)) {
-        setFile(null);
-        setView(null);
-        if (pageRef.current.kind === "file") setPage(MAP_ROOT);
-      }
+      // A branch switch (or a delete) took the open file away.
+      const open = openPath();
+      if (open && t.children.length > 0 && !treeHas(t, open)) rename(ROOT);
     });
-  }, []);
+  }, [rename]);
   const refreshRepoData = useCallback(() => {
     refreshTree();
     void api.getModuleMap().then(setModuleMap);
@@ -196,15 +247,27 @@ function Shell() {
       .then(setGit)
       .catch(() => setGit(null));
   }, []);
+  /** What the AI control says is covered. After the drawing, never before it. */
+  const coverTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const refreshCoverage = useCallback(() => {
+    clearTimeout(coverTimer.current);
+    coverTimer.current = setTimeout(() => {
+      if (!repoRef.current) return;
+      api.aiCoverage().then(setCoverage, () => setCoverage(null));
+    }, 700);
+  }, []);
+  const reloadFile = useCallback((path: string) => {
+    invalidate(path);
+    if (openPath() === path) void api.getFileView(path).then(setView, () => {});
+  }, []);
 
-  // Backend events.
   useEffect(() => {
     let treeTimer: ReturnType<typeof setTimeout> | undefined;
     let gitTimer: ReturnType<typeof setTimeout> | undefined;
     const offs: Promise<() => void>[] = [
       api.listen("index_progress", (p) => {
         // A follow-up run that found nothing to do (the watcher after a branch switch already
-        // reindexed the files) keeps the last "Indexed N files" rather than showing 0.
+        // reindexed the files) keeps the last "Read N files" rather than showing 0.
         setProgress((prev) => (p.phase !== "walk" && p.total === 0 && prev?.phase === "done" && prev.total > 0 ? prev : p));
         if (p.phase === "parse" && treeWanted.current) {
           treeWanted.current = false;
@@ -221,32 +284,28 @@ function Shell() {
       api.listen("index_done", (r) => {
         setRepo(r);
         refreshRepoData();
-        // A file opened mid-index was shown before its imports resolved; refresh it now.
-        const open = fileRef.current?.path;
-        if (open) {
-          invalidate(open);
-          void api.getFileView(open).then(setView).catch(() => {});
-        }
+        forgetAiTexts();
+        refreshCoverage();
+        // A file opened mid-index was shown before its imports resolved.
+        const open = openPath();
+        if (open) reloadFile(open);
         setTimeout(() => setProgress((p) => (p?.phase === "done" ? null : p)), 4000);
       }),
-      api.listen("job_progress", setJobs),
       // Files saved in an editor: refresh the open file when it is among them.
       api.listen("files_changed", (paths) => {
         clearTimeout(gitTimer);
         gitTimer = setTimeout(refreshGit, 800);
-        const open = fileRef.current?.path;
-        if (open && paths.includes(open)) {
-          invalidate(open);
-          void api.getFileView(open).then(setView).catch(() => {});
-        }
+        const open = openPath();
+        if (open && paths.includes(open)) reloadFile(open);
       }),
       api.listen("ai_status", setAi),
+      api.listen("summary_ready", ({ path }) => {
+        reloadFile(path);
+        forgetAiTexts(path);
+        refreshCoverage();
+      }),
       // Every event, for the developer panel.
       ...EVENT_NAMES.map((n) => api.listen(n, (p) => recordEvent(n, p))),
-      api.listen("summary_ready", ({ path }) => {
-        invalidate(path);
-        if (fileRef.current?.path === path) void api.getFileView(path).then(setView);
-      }),
     ];
     void backend().then((b) => setMode(b.kind));
     void api.recentRepos().then(setRecent);
@@ -256,7 +315,7 @@ function Shell() {
       clearTimeout(gitTimer);
       offs.forEach((p) => void p.then((off) => off()));
     };
-  }, [refreshRepoData, refreshTree, refreshGit]);
+  }, [refreshRepoData, refreshTree, refreshGit, refreshCoverage, reloadFile]);
 
   // Git status: on focus, and every 10 s while the window is visible.
   useEffect(() => {
@@ -276,28 +335,13 @@ function Shell() {
     (s: GitStatus) => {
       setGit(s);
       refreshRepoData();
-      const open = fileRef.current?.path;
-      if (open) {
-        invalidate(open);
-        void api
-          .getFileView(open)
-          .then(setView)
-          .catch(() => {
-            setFile(null);
-            setView(null);
-            if (pageRef.current.kind === "file") setPage(MAP_ROOT);
-          });
-      }
+      const open = openPath();
+      if (!open) return;
+      invalidate(open);
+      api.getFileView(open).then(setView, () => rename(ROOT));
     },
-    [refreshRepoData],
+    [refreshRepoData, rename],
   );
-
-  const openCompare = useCallback((base: string | null, head: string | null) => {
-    pushHereRef.current();
-    peek.close();
-    setCompareReq((r) => ({ base, head, nonce: (r?.nonce ?? 0) + 1 }));
-    setCompareOn(true);
-  }, [peek]);
 
   const openRepo = useCallback(
     async (path: string) => {
@@ -307,143 +351,34 @@ function Shell() {
         treeWanted.current = true;
         setTree(null);
         setGit(null);
-        setCompareReq(null);
-        setCompareOn(false);
         const r = await api.openRepo(path);
-        setRepo(r);
-        setFile(null);
-        setView(null);
-        setPage(MAP_ROOT);
-        setDiagrams([]);
-        setHistory(EMPTY_HISTORY);
         invalidate();
+        forgetAiTexts();
+        looks.current = null;
+        commit(startHistory(ROOT));
+        setCompareReq(null);
+        setCoverage(null);
+        setView(null);
+        setArchitecture(null);
+        setModuleMap(null);
+        repoRef.current = r;
+        setRepo(r);
         refreshRepoData();
-        void api.getJobs().then(setJobs);
+        refreshCoverage();
+        void api.recentRepos().then(setRecent);
+        if (!getPrefs().guideSeen) setGuide(true);
       } catch (e) {
         setOpenError(e instanceof Error ? e.message : String(e));
       } finally {
         setBusy(false);
       }
     },
-    [refreshRepoData],
+    [refreshRepoData, refreshCoverage, commit],
   );
-
   const pickRepo = useCallback(async () => {
     const p = await api.pickFolder();
     if (p) await openRepo(p);
   }, [openRepo]);
-  pickRepoRef.current = pickRepo;
-
-  /** Where the reader is now, as a history entry. */
-  const here = useCallback((): Location | null => {
-    if (!repoRef.current) return null;
-    if (compareRef.current) return pageLocation({ kind: "compare" });
-    if (pageRef.current.kind !== "file") return pageLocation(pageRef.current as Exclude<Page, { kind: "file" }>);
-    const f = fileRef.current;
-    if (!f) return null;
-    const l = locationOf.current?.() ?? { selection: null, scroll: 0 };
-    return { path: f.path, symbol: f.symbol, line: f.line, selection: l.selection, scroll: l.scroll };
-  }, []);
-
-  const pushHere = useCallback(() => {
-    const h = here();
-    if (h) setHistory((x) => push(x, h));
-  }, [here]);
-
-  const pushHereRef = useRef(pushHere);
-  pushHereRef.current = pushHere;
-
-  /** Every file open and every go to definition records where the reader was. */
-  const openFile = useCallback(
-    (path: string, opts?: { line?: number | null; symbol?: string | null }) => {
-      pushHere();
-      peek.close();
-      setCompareOn(false);
-      setPage({ kind: "file" });
-      setFile((cur) => ({ path, symbol: opts?.symbol ?? null, line: opts?.line ?? null, nonce: (cur?.nonce ?? 0) + 1 }));
-    },
-    [pushHere, peek],
-  );
-
-  /** Every page change records where the reader was, like opening a file does. */
-  const goTo = useCallback(
-    (p: Page) => {
-      if (!compareRef.current && samePage(pageRef.current, p)) return;
-      pushHere();
-      peek.close();
-      setCompareOn(p.kind === "compare");
-      if (p.kind !== "compare") setPage(p);
-    },
-    [pushHere, peek],
-  );
-  const openMap = useCallback((path: string) => goTo({ kind: "map", path }), [goTo]);
-  const openStory = useCallback((path: string, unit: string) => goTo({ kind: "story", path, unit }), [goTo]);
-  const openPaths = useCallback((from: string, to: string) => goTo({ kind: "paths", from, to }), [goTo]);
-  const goBackOrMap = useRef<() => void>(() => {});
-
-  // A stable callback for the sidebar, so index progress (many events a second) does not
-  // re-render a 100k-file tree.
-  const openFileRef = useRef(openFile);
-  openFileRef.current = openFile;
-  const openFromTree = useCallback((p: string) => openFileRef.current(p), []);
-
-  const travel = useCallback(
-    (dir: "back" | "forward") => {
-      const cur = here();
-      if (!cur) return;
-      const r = dir === "back" ? historyBack(history, cur) : historyForward(history, cur);
-      if (!r) return;
-      setHistory(r.history);
-      peek.close();
-      setCompareOn(r.to.page?.kind === "compare");
-      if (r.to.page) {
-        if (r.to.page.kind !== "compare") setPage(r.to.page);
-        return;
-      }
-      setPage({ kind: "file" });
-      setFile((f) => ({ path: r.to.path, symbol: null, line: null, nonce: (f?.nonce ?? 0) + 1, restore: { selection: r.to.selection, scroll: r.to.scroll } }));
-    },
-    [history, here, peek],
-  );
-
-  goBackOrMap.current = () => (history.back.length ? travel("back") : goTo(MAP_ROOT));
-
-  // ⌘[ and ⌘] (Ctrl elsewhere), the mouse's back and forward buttons, ⌘O to open a repo.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-      if (e.ctrlKey && !e.metaKey && e.code === "Backquote") (e.preventDefault(), toggleTerminal(true));
-      else if (e.shiftKey && e.key.toLowerCase() === "d") (e.preventDefault(), setPrefs({ devPanel: !getPrefs().devPanel }));
-      else if (e.key === ",") (e.preventDefault(), setSettingsOpen(true));
-      else if (e.key === "[") (e.preventDefault(), travel("back"));
-      else if (e.key === "]") (e.preventDefault(), travel("forward"));
-      else if (e.key === "o") (e.preventDefault(), void pickRepoRef.current());
-    };
-    const onMouse = (e: MouseEvent) => {
-      if (e.button === 3) (e.preventDefault(), travel("back"));
-      else if (e.button === 4) (e.preventDefault(), travel("forward"));
-    };
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("mouseup", onMouse);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("mouseup", onMouse);
-    };
-  }, [travel, toggleTerminal]);
-
-  // Load the file view whenever another file opens.
-  useEffect(() => {
-    if (!file) return;
-    let alive = true;
-    setViewError(null);
-    api
-      .getFileView(file.path)
-      .then((v) => alive && setView(v))
-      .catch((e: unknown) => alive && setViewError(e instanceof Error ? e.message : String(e)));
-    return () => {
-      alive = false;
-    };
-  }, [file?.path]);
 
   // Launch arguments: `isoline <repo> [file]` in the app, `?repo=`/`?open=` in a browser.
   useEffect(() => {
@@ -456,241 +391,178 @@ function Shell() {
     });
   }, [mode]);
 
-  const onSearchPick = useCallback((h: SearchHit) => openFile(h.path, { line: h.line, symbol: h.kind === "symbol" ? h.name : null }), [openFile]);
-
-  const showView = view && file && view.path === file.path ? view : null;
-  const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
-  const aiRuns = useAiRuns({ status: ai, view: compareOn || page.kind !== "file" ? null : showView, repoRoot: repo?.root ?? null, auto: prefs.aiAuto });
-  // An architecture or repo run renames modules and writes the overview: reload both.
-  const jobDone = aiRuns.job?.finished && (aiRuns.job.scope === "architecture" || aiRuns.job.scope === "repo") ? aiRuns.job.jobId : null;
+  // ---------- keys and mouse ----------
   useEffect(() => {
-    if (jobDone != null) refreshRepoData();
-  }, [jobDone, refreshRepoData]);
-  // The module selected on the repo page: the map focuses on it and the sidebar shows its files.
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target instanceof Element ? e.target : null;
+      const typing = !!t?.closest(TYPING);
+      const cmd = e.metaKey || e.ctrlKey;
+      const run = (f: () => void) => (e.preventDefault(), f());
+      if (e.defaultPrevented) return;
+      if (e.altKey && !cmd && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        // In text these keys move by a word. A flow's columns move with them too.
+        if (!typing && !t?.closest(".sq-head")) run(() => jump(e.key === "ArrowLeft" ? -1 : 1));
+        return;
+      }
+      if (e.altKey) return;
+      if (cmd) {
+        const key = e.key.toLowerCase();
+        if (e.ctrlKey && !e.metaKey && e.code === "Backquote") run(() => toggleTerminal(true));
+        else if (e.shiftKey) key === "d" && run(() => setPrefs({ devPanel: !getPrefs().devPanel }));
+        else if (key === ",") run(() => setSettingsOpen(true));
+        else if (key === "[") run(() => jump(-1));
+        else if (key === "]") run(() => jump(1));
+        else if (key === "o") run(() => void pickRepo());
+        else if (key === "b" && !t?.closest(".term-panel")) run(() => setPrefs({ files: !getPrefs().files }));
+        return;
+      }
+      if (typing || t?.closest("dialog, [role=dialog], [role=menu]") || document.querySelector("dialog[open]")) return;
+      if (e.key === "?") run(() => setKeysOpen(true));
+      else if (e.key === "Backspace" && repoRef.current) run(up);
+    };
+    // The side buttons of a mouse.
+    const onMouse = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      jump(e.button === 3 ? -1 : 1);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mouseup", onMouse);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mouseup", onMouse);
+    };
+  }, [jump, up, pickRepo, toggleTerminal]);
+
+  // ---------- the file on screen ----------
+  const filePath = place.kind === "file" ? place.path : null;
+  useEffect(() => {
+    if (!filePath) return;
+    let alive = true;
+    setViewError(null);
+    api
+      .getFileView(filePath)
+      .then((v) => alive && setView(v))
+      .catch((e: unknown) => alive && setViewError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      alive = false;
+    };
+  }, [filePath]);
+  const showView = view && view.path === filePath ? view : null;
+
+  // ---------- AI ----------
+  const aiRuns = useAiRuns({ status: ai, view: showView, repoRoot: repo?.root ?? null, auto: prefs.aiAuto });
+  const askAi = useCallback((scope?: AiScope) => setAsk((a) => ({ n: a.n + 1, scope })), []);
+  // A finished run: the overview, the folders' descriptions and the counts can all be new.
+  const ended = aiRuns.job?.finished ? aiRuns.job : null;
+  useEffect(() => {
+    if (!ended) return;
+    forgetAiTexts();
+    refreshCoverage();
+    if (ended.scope === "architecture" || ended.scope === "repo") refreshRepoData();
+  }, [ended, refreshRepoData, refreshCoverage]);
+
+  // ---------- the file tree ----------
   const [modFocus, setModFocus] = useState<string | null>(null);
   useEffect(() => setModFocus(null), [repo?.root]);
   const clearModFocus = useCallback(() => setModFocus(null), []);
   const focusModule = useMemo(() => moduleMap?.modules.find((m) => m.id === modFocus) ?? null, [moduleMap, modFocus]);
   const moduleNames = useMemo(() => new Map((moduleMap?.modules ?? []).map((m) => [m.id, m.name])), [moduleMap]);
-  const modulesById = useMemo(() => new Map((moduleMap?.modules ?? []).map((m) => [m.id, m])), [moduleMap]);
-  const onFile = !compareOn && page.kind === "file";
-  const indexing = !!progress && progress.phase !== "done";
-  const justIndexed = !!progress && progress.phase === "done";
-  const jobsRunning = !!jobs && !!repo && jobs.running > 0;
-  const registerLocation = useCallback((f: (() => WorkbenchLocation) | null) => {
-    locationOf.current = f;
+
+  const recentPlaces = useMemo((): Recent[] => {
+    const out: Recent[] = [];
+    const seen: Place[] = [place];
+    for (let i = history.entries.length - 1; i >= 0 && out.length < RECENT_MAX; i--) {
+      const p = history.entries[i].place;
+      if ((p.kind !== "file" && p.kind !== "flow" && !(p.kind === "map" && p.path)) || seen.some((x) => samePlace(x, p))) continue;
+      seen.push(p);
+      out.push({ label: describe(p), where: p.path, icon: p.kind === "map" ? "map" : p.kind === "file" ? "file" : "flow", go: () => go(p) });
+    }
+    return out;
+  }, [history, place, go]);
+
+  const indexing = progress && progress.phase !== "done" ? progress : null;
+  const startGuide = useCallback(() => {
+    openMap("");
+    setGuide(true);
+  }, [openMap]);
+  const endGuide = useCallback(() => {
+    setGuide(false);
+    setPrefs({ guideSeen: true });
   }, []);
 
   return (
     <div className="app">
-      <header className="appbar">
-        {/* The native window's title bar already says "Isoline"; the wordmark is for the browser. */}
-        {mode !== "tauri" && (
-          <button
-            type="button"
-            className="wordmark"
-            onClick={() => goTo(MAP_ROOT)}
-            disabled={!repo}
-          >
-            Isoline
-          </button>
+      <header className="bar">
+        {repo ? (
+          <>
+            <button type="button" className="icon-btn" aria-pressed={prefs.files} aria-label="File tree" title={`File tree (${MAC ? "⌘" : "Ctrl+"}B)`} onClick={() => setPrefs({ files: !prefs.files })}>
+              <Icon name="tree" />
+            </button>
+            <RepoMenu repo={repo} recent={recent} onOpen={(p) => void openRepo(p)} onPick={() => void pickRepo()} onAbout={openAbout} />
+            {git?.isRepo && <BranchMenu status={git} onSwitched={onSwitched} onStatus={setGit} onCompare={(base, head) => openChanges({ base, head })} />}
+            <Places area={place.kind === "about" ? null : areaOf(place)} git={!git || git.isRepo} onMap={() => openMap("")} onFlows={openFlows} onChanges={() => openChanges()} />
+            <SearchBox recent={recentPlaces} onPick={(h) => openFile(h.path, { line: h.line, symbol: h.kind === "symbol" ? h.name : null })} onFlow={openFlow} />
+          </>
+        ) : (
+          <span className="brand">
+            <img src="./favicon.svg" alt="" width={20} height={20} /> Isoline
+          </span>
         )}
-        {repo && (
-          <Menu
-            className="repo-menu"
-            label={<span className="reponame-label">{repo.name}</span>}
-            ariaLabel={`Repo ${repo.name}`}
-            align="left"
-            items={[
-              {
-                kind: "action",
-                label: "Languages and modules",
-                onSelect: () => goTo({ kind: "about" }),
-              },
-              { kind: "action", label: "Open repo…", hint: "⌘O", onSelect: () => void pickRepo() },
-              ...(recent.filter((r) => r !== repo.root).length ? [{ kind: "sep" as const }, { kind: "label" as const, label: "Recent repos" }] : []),
-              ...recent.filter((r) => r !== repo.root).map((r) => ({ kind: "action" as const, label: <code>{r}</code>, onSelect: () => void openRepo(r) })),
-            ]}
-          />
-        )}
-        {repo && git?.isRepo && <BranchMenu status={git} onSwitched={onSwitched} onStatus={setGit} onCompare={openCompare} />}
-        {repo && (
-          <button type="button" className="iso-btn" aria-pressed={sidebar} onClick={() => setSidebar(!sidebar)}>
-            Files
-          </button>
-        )}
-        {repo && (
-          <button type="button" className="iso-btn" aria-pressed={!compareOn && page.kind === "map"} onClick={() => openMap("")} title="What is in this repo and where to start">
-            Map
-          </button>
-        )}
-        {repo && git?.isRepo && (
-          <button
-            type="button"
-            className="iso-btn"
-            aria-pressed={compareOn}
-            onClick={() => {
-              if (compareOn) goBackOrMap.current();
-              else if (compareReq) goTo({ kind: "compare" });
-              else openCompare(null, null);
-            }}
-          >
-            Compare
-          </button>
-        )}
-        {repo && (
-          <Menu
-            className="diagrams-menu"
-            label="Diagrams"
-            ariaLabel="Diagrams"
-            align="left"
-            onOpen={() => void api.diagrams().then(setDiagrams).catch(() => setDiagrams([]))}
-            items={[
-              { kind: "action", label: "Find a path between two places…", onSelect: () => openPaths(file && page.kind === "file" ? file.path : "", "") },
-              { kind: "sep" },
-              { kind: "label", label: diagrams.length ? "Saved" : "No saved diagrams. Open a function and choose Follow calls to draw one." },
-              ...diagrams.map((d) => ({ kind: "action" as const, label: d.title, onSelect: () => goTo({ kind: "story", path: d.path, unit: d.unit, diagram: d }) })),
-            ]}
-          />
-        )}
-        {history.back.length > 0 && (
-          <button type="button" className="iso-btn quiet" onClick={() => travel("back")} aria-label={`Back to ${describe(history.back[history.back.length - 1])}`} title={`Back to ${describe(history.back[history.back.length - 1])} (⌘[)`}>
-            Back
-          </button>
-        )}
-        {history.forward.length > 0 && (
-          <button type="button" className="iso-btn quiet" onClick={() => travel("forward")} aria-label={`Forward to ${describe(history.forward[history.forward.length - 1])}`} title={`Forward to ${describe(history.forward[history.forward.length - 1])} (⌘])`}>
-            Forward
-          </button>
-        )}
-        <SearchBox enabled={!!repo} onPick={onSearchPick} />
-        <div className="status" aria-live="polite">
+        <div className="bar-end">
           {mode === "mock" && (
-            <span className="mock-tag" {...peek.bind(() => ({ kind: "text", title: "Mock data", body: "Running in a browser against the mock backend: the data is the prototype's sample repo." }))}>
-              mock data
+            <span className="caption" title="Running in a browser on made-up data">
+              Sample data
             </span>
           )}
-          {(indexing || justIndexed || jobsRunning) && progress !== undefined && (
-            <span
-              className="indexing"
-              {...peek.bind(() =>
-                jobs
-                  ? {
-                      kind: "text",
-                      title: "Background work",
-                      body: (
-                        <>
-                          {jobs.running} running, {jobs.queued} queued, {jobs.failed} failed. Cache: {fmtInt(num(jobs.cacheHits))} hits, {fmtInt(num(jobs.cacheMisses))} misses ({Math.round(jobs.hitRate * 100)}%).
-                          {progress?.current ? <div className="muted">Now: {progress.current}</div> : null}
-                        </>
-                      ),
-                    }
-                  : null,
-              )}
-            >
-              {indexing && progress ? (
-                <>
-                  Indexing · {PHASE_TEXT[progress.phase]} {fmtInt(progress.done)} / {fmtInt(progress.total)}
-                  <span className="pbar">
-                    <span style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }} />
-                  </span>
-                </>
-              ) : justIndexed && progress ? (
-                // A run that found nothing to read is good news, not "0 files".
-                progress.total === 0 ? (
-                  <span title={`Nothing has changed since the last run. Checked in ${fmtMs(num(progress.elapsedMs))}.`}>Index is up to date</span>
-                ) : (
-                  <>
-                    Indexed {plural(progress.total, "file")} in {fmtMs(num(progress.elapsedMs))}
-                  </>
-                )
-              ) : null}
-              {jobsRunning && jobs && <> {indexing || justIndexed ? "· " : ""}Jobs · {jobs.running} running</>}
-            </span>
-          )}
-        </div>
-        {repo && <AiPanel status={ai} setStatus={setAi} filePath={onFile ? (file?.path ?? null) : null} job={aiRuns.job} onRun={aiRuns.run} openSignal={aiOpen} />}
-        <button type="button" className="iso-btn quiet" aria-pressed={prefs.termOpen} onClick={() => toggleTerminal(false)} title={`Terminal (${navigator.platform.includes("Mac") ? "⌃`" : "Ctrl+`"})`}>
-          Terminal
-        </button>
-        <button type="button" className="iso-btn quiet" aria-haspopup="dialog" onClick={() => setSettingsOpen(true)} title={`Settings (${navigator.platform.includes("Mac") ? "⌘," : "Ctrl+,"})`}>
-          Settings
-        </button>
-        <div className="theme-wrap">
-          <button type="button" className="iso-btn quiet" aria-expanded={themeOpen} onClick={() => setThemeOpen(!themeOpen)}>
-            Theme
-          </button>
-          {themeOpen && (
-            <div className="popover theme-pop" role="dialog" aria-label="Theme" onKeyDown={(e) => e.key === "Escape" && setThemeOpen(false)}>
-              <Seg
-                label="Theme"
-                value={theme}
-                onChange={(t) => {
-                  setTheme(t);
-                  setThemeOpen(false);
-                }}
-                options={[
-                  ["system", "System"],
-                  ["light", "Light"],
-                  ["dark", "Dark"],
-                ]}
-              />
-            </div>
-          )}
+          <Indexing progress={progress} />
+          {repo && <AiPanel status={ai} setStatus={setAi} coverage={coverage} filePath={filePath} job={aiRuns.shown} onRun={aiRuns.run} onClearJob={aiRuns.clear} ask={ask} />}
+          <HelpMenu
+            guide={!!repo}
+onGuide={startGuide}
+            onKeys={() => setKeysOpen(true)}
+          />
+          <MoreMenu theme={theme} onTheme={setTheme} terminal={prefs.termOpen} onTerminal={() => toggleTerminal(false)} onSettings={() => setSettingsOpen(true)} />
         </div>
       </header>
+      {repo && <Trail history={history} repo={repo.name} onTravel={jump} onGo={(p) => void climb(p)} />}
       <div className={`work dock-${prefs.termDock}`}>
-        <div className={`body${repo && sidebar ? " with-side" : ""}`}>
-          {repo && sidebar && tree && <Sidebar key={repo.root} repo={repo.root} tree={tree} openPath={onFile ? (file?.path ?? null) : null} onOpen={openFromTree} emptyText={progress?.phase === "done" ? "No files to show." : "Listing files…"} moduleNames={moduleNames} focusModule={focusModule} onClearFocus={clearModFocus} />}
+        <div className={`body${repo && prefs.files ? " with-side" : ""}`}>
+          {repo && prefs.files && tree && <Sidebar key={repo.root} repo={repo.root} tree={tree} openPath={filePath} onOpen={openFile} emptyText={progress?.phase === "done" ? "No files to show." : "Listing files…"} moduleNames={moduleNames} focusModule={focusModule} onClearFocus={clearModFocus} />}
           <main className="content">
             {!repo && <StartScreen recent={recent} onOpen={(p) => void openRepo(p)} onPick={() => void pickRepo()} busy={busy} error={openError} />}
             {repo && compareReq && (
-              <div className="compare-host" hidden={!compareOn}>
-                <CompareView status={git} moduleMap={moduleMap} request={compareReq} onOpenFile={(p, line) => openFile(p, { line })} ai={ai} onOpenAi={() => setAiOpen((n) => n + 1)} />
+              <div className="compare-host" hidden={place.kind !== "changes"}>
+                <CompareView status={git} moduleMap={moduleMap} request={compareReq} onOpenFile={(p, line) => openFile(p, { line })} ai={ai} onOpenAi={() => askAi()} />
               </div>
             )}
-            {repo && !compareOn && page.kind === "map" && (
-              <MapPage
-                repo={repo}
-                path={page.path}
-                onPath={openMap}
+            {repo && place.kind === "map" && (
+              <MapPage repo={repo} path={place.path} slot={slot} onMap={openMap} onRefine={(path) => rename({ kind: "map", path })} onOpenFile={openFile} onOpenFlow={openFlow} onFindPath={openConnect} indexing={indexing} modules={moduleMap?.modules ?? []} arch={architecture} ai={ai} aiBusy={!!aiRuns.job && !aiRuns.job.finished} onAskAi={askAi} onAbout={openAbout} onFlows={openFlows} />
+            )}
+            {repo && place.kind === "flows" && <FlowsPage slot={slot} repo={repo} indexing={!!indexing} arch={architecture} modules={moduleMap?.modules ?? []} onMap={openMap} onOpenFlow={openFlow} onConnect={openConnect} />}
+            {repo && place.kind === "flow" && <StoryPage key={slot.id} start={place} slot={slot} onOpenFile={openFile} onOpenFlow={openFlow} />}
+            {repo && place.kind === "connect" && (
+              <PathPage
+                from={place.from}
+                to={place.to}
+                slot={slot}
+                onChange={(from, to) => (place.from && place.to && from && to ? openConnect(from, to) : rename({ kind: "connect", from, to }))}
                 onOpenFile={openFile}
-                onOpenStory={openStory}
-                onFindPath={openPaths}
-                indexing={indexing ? progress : null}
-                overview={<ArchitecturePanel arch={architecture} modules={modulesById} ai={ai} job={aiRuns.job} onRun={aiRuns.run} onOpenAi={() => setAiOpen((n) => n + 1)} onSelect={(id) => openMap(modulesById.get(id)?.dir ?? "")} selected={null} />}
+                onOpenFlow={openFlow}
               />
             )}
-            {repo && !compareOn && page.kind === "story" && <StoryPage key={`${page.path}#${page.unit}#${page.diagram?.id ?? ""}`} start={page} onOpenFile={openFile} onOpenStory={openStory} onClose={() => goBackOrMap.current()} />}
-            {repo && !compareOn && page.kind === "paths" && <PathPage from={page.from} to={page.to} onChange={(from, to) => setPage({ kind: "paths", from, to })} onOpenFile={openFile} onOpenStory={openStory} onClose={() => goBackOrMap.current()} />}
-            {repo && !compareOn && page.kind === "about" && <RepoOverview repo={repo} moduleMap={moduleMap} progress={indexing ? progress : null} onModuleRenamed={refreshRepoData} ai={{ arch: architecture, status: ai, job: aiRuns.job, onRun: aiRuns.run, onOpenAi: () => setAiOpen((n) => n + 1) }} sel={modFocus} setSel={setModFocus} />}
-            {repo && onFile && file && viewError && (
-              <div className="start">
-                <p className="err">
-                  Could not open {file.path}: {viewError}
-                </p>
+            {repo && place.kind === "about" && <RepoOverview repo={repo} moduleMap={moduleMap} progress={indexing} onModuleRenamed={refreshRepoData} arch={architecture} ai={ai} aiBusy={!!aiRuns.job && !aiRuns.job.finished} onAskAi={askAi} sel={modFocus} setSel={setModFocus} onMap={openMap} />}
+            {repo && filePath && viewError && (
+              <div className="mstate" role="alert">
+                <h2>This file could not be opened</h2>
+                <p>{viewError}</p>
               </div>
             )}
-            {repo && onFile && file && !viewError && !showView && <div className="loading muted">Opening {file.path}…</div>}
-            {onFile && showView && showView.tier === "full" && (
-              <Workbench
-                key={showView.path}
-                view={showView}
-                focusName={file?.symbol}
-                focusLine={file?.line}
-                focusNonce={file?.nonce}
-                restore={file?.restore ?? null}
-                restoreNonce={file?.restore ? file.nonce : 0}
-                onOpenFile={openFile}
-                onOpenStory={openStory}
-                onPushHistory={pushHere}
-                registerLocation={registerLocation}
-                onOpenAi={() => setAiOpen((n) => n + 1)}
-                ai={aiRuns.fileAi}
-                onSummarize={aiRuns.summarizeFile}
-              />
+            {repo && filePath && !viewError && !showView && <div className="mstate muted wait-late">Opening…</div>}
+            {showView && !viewError && showView.tier === "full" && place.kind === "file" && (
+              <Workbench key={showView.path} nudge={nudge} view={showView} slot={slot} focusName={place.symbol} focusLine={place.line} onOpenFile={openFile} onOpenFlow={openFlow} onOpenAi={() => askAi()} ai={aiRuns.fileAi} onSummarize={aiRuns.summarizeFile} />
             )}
-            {onFile && showView && showView.tier !== "full" && <PlainFile key={showView.path} view={showView} focusLine={file?.line} onOpenFile={openFile} ai={aiRuns.fileAi} onOpenAi={() => setAiOpen((n) => n + 1)} onSummarize={aiRuns.summarizeFile} />}
+            {showView && !viewError && showView.tier !== "full" && place.kind === "file" && <PlainFile key={showView.path} view={showView} slot={slot} focusLine={place.line} onOpenFile={openFile} ai={aiRuns.fileAi} onOpenAi={() => askAi()} onSummarize={aiRuns.summarizeFile} />}
           </main>
         </div>
         <TerminalPanel
@@ -707,16 +579,28 @@ function Shell() {
           onResize={(px) => setPrefs(prefs.termDock === "bottom" ? { termHeight: px } : { termWidth: px })}
         />
       </div>
+      {repo && guide && <Guide place={place} onEnd={endGuide} />}
       {prefs.devPanel && <DevPanel onClose={() => setPrefs({ devPanel: false })} ai={ai} repo={repo} />}
+      <Keys open={keysOpen} onClose={() => setKeysOpen(false)} />
       <SettingsDialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         ai={ai}
+        theme={theme}
+        onTheme={setTheme}
+        onGuide={
+          repo
+            ? () => {
+                setSettingsOpen(false);
+                startGuide();
+              }
+            : null
+        }
         onSignIn={
           repo
             ? () => {
                 setSettingsOpen(false);
-                setAiOpen((n) => n + 1);
+                askAi();
               }
             : null
         }

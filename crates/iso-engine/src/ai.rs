@@ -10,8 +10,9 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use iso_ai::{AiEngine, FileInput, FullReport, ModuleInput, Progress};
 use iso_core::ipc::{
-    AiEstimate, AiScope, ArchFlow, ArchLayer, Architecture, ChangeKind, ChangeReview, Comparison,
-    ModuleEdge, ModuleNote, ReviewKind, ReviewNote, ReviewState,
+    AiCoverage, AiEstimate, AiFileTexts, AiFnText, AiJobDone, AiScope, ArchFlow, ArchLayer,
+    Architecture, ChangeKind, ChangeReview, Comparison, ModuleEdge, ModuleNote, ReviewKind,
+    ReviewNote, ReviewState,
 };
 use iso_core::{FileFacts, FileId, FlowUnit, Tier};
 use iso_index::FileRow;
@@ -40,6 +41,56 @@ impl AiHook for AiLayer {
             types: c.types,
             overview: c.overview,
         }
+    }
+
+    fn stored(&self) -> iso_ai::Stored {
+        self.ai.stored()
+    }
+}
+
+/// Files whose stored text one `ai_texts` call reads: what fits on a screen.
+const TEXTS_MAX: usize = 80;
+
+/// What the UI is told when a run ends. Failures are said with their reason also when a part
+/// of the run worked.
+pub fn job_done(job_id: u64, res: &Result<FullReport>) -> AiJobDone {
+    let rep = match res {
+        Ok(rep) => rep,
+        Err(e) => {
+            return AiJobDone {
+                job_id,
+                stored: 0,
+                failed: 0,
+                cost_usd: 0.0,
+                error: Some(format!("{e:#}")),
+                reason: None,
+            };
+        }
+    };
+    let passes = || {
+        std::iter::once(&rep.leaf)
+            .chain(rep.cluster.as_ref().map(|c| &c.run))
+            .chain(rep.repo.as_ref().map(|r| &r.run))
+    };
+    let stored = passes().map(|p| p.stored).sum();
+    let failed = passes().map(|p| p.failed).sum();
+    let reason = passes()
+        .find_map(|p| p.errors.first())
+        .map(|e| e.message.clone());
+    let error = if passes().any(|p| p.stopped_by_budget) {
+        Some("Stopped at the budget.".to_string())
+    } else if stored == 0 && failed > 0 {
+        Some(reason.clone().unwrap_or_else(|| "No reason given.".into()))
+    } else {
+        None
+    };
+    AiJobDone {
+        job_id,
+        stored,
+        failed,
+        cost_usd: rep.cost_usd(),
+        error,
+        reason,
     }
 }
 
@@ -135,6 +186,83 @@ impl Engine {
             edges,
             colors,
         })
+    }
+
+    /// What is stored about these files, for drawings that name them. Reads the cache only, and
+    /// leaves out the files nothing was written about.
+    pub fn ai_texts(&self, paths: &[String]) -> Result<Vec<AiFileTexts>> {
+        let hook = self.ai_hook.read().clone();
+        let Some(hook) = hook else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for path in paths.iter().take(TEXTS_MAX) {
+            let Some(row) = self.index.read(|c| iso_index::file_by_path(c, path))? else {
+                continue;
+            };
+            if row.tier == Tier::Text {
+                continue;
+            }
+            let c = hook.cached(&row, &self.facts_for(&row)?, &[]);
+            let mut functions: Vec<AiFnText> = c
+                .summaries
+                .into_iter()
+                .filter(|(_, s)| s.ai && !s.desc.is_empty())
+                .map(|(name, s)| AiFnText {
+                    name,
+                    text: s.desc,
+                    model: s.model,
+                })
+                .collect();
+            if functions.is_empty() && c.overview.is_none() {
+                continue;
+            }
+            functions.sort_by(|a, b| a.name.cmp(&b.name));
+            out.push(AiFileTexts {
+                path: path.clone(),
+                overview: c.overview,
+                functions,
+            });
+        }
+        Ok(out)
+    }
+
+    /// How much of the repo a model has described. Reads the cache only.
+    pub fn ai_coverage(&self) -> Result<AiCoverage> {
+        let mods = self.index.read(iso_index::modules_all)?;
+        let mut cov = AiCoverage {
+            files: 0,
+            files_covered: 0,
+            functions: 0,
+            functions_covered: 0,
+            modules: mods.len() as u32,
+            modules_covered: mods
+                .iter()
+                .filter(|m| m.source == "ai" && m.role.is_some())
+                .count() as u32,
+            architecture: self.architecture()?.is_some(),
+        };
+        let stored = self.ai_hook.read().as_ref().map(|h| h.stored());
+        for row in self.index.read(iso_index::files_all)? {
+            if row.tier == Tier::Text {
+                continue;
+            }
+            cov.files += 1;
+            // Nothing is stored for any repo: the facts need not be read.
+            let Some(stored) = stored.as_ref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let facts = self.facts_for(&row)?;
+            cov.functions += facts
+                .symbols
+                .iter()
+                .filter(|s| s.kind.is_callable())
+                .count() as u32;
+            let (fns, overview) = stored.of(&row.path, row.lang, &facts);
+            cov.functions_covered += fns;
+            cov.files_covered += u32::from(fns > 0 || overview);
+        }
+        Ok(cov)
     }
 
     fn require_ai(&self) -> Result<()> {

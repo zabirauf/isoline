@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { AiStatus } from "../ipc/bindings/AiStatus";
 import type { FileView } from "../ipc/bindings/FileView";
-import { AUTO_MAX_USD, asksFirst, autoMaxUsd, fileAiState, type AiJob } from "./aiRuns";
+import { reasonText, AUTO_MAX_USD, asksFirst, autoMaxUsd, fileAiState, troubleAfter, type AiJob } from "./aiRuns";
 import { DEFAULT_PREFS, PREFS_KEY, loadPrefs, savePrefs } from "./prefs";
 
 const view = (over: Partial<FileView> = {}) => ({ path: "src/a.ts", tier: "full", overview: null, ...over }) as unknown as FileView;
 const status = (over: Partial<AiStatus> = {}) => ({ signedIn: true, enabledForRepo: true, ...over }) as AiStatus;
-const job = (over: Partial<AiJob> = {}): AiJob => ({ jobId: 1, scope: "file", path: "src/a.ts", done: 2, total: 5, costUsd: 0.001, finished: false, error: null, stored: 0, ...over });
+const job = (over: Partial<AiJob> = {}): AiJob => ({ jobId: 1, scope: "file", path: "src/a.ts", done: 2, total: 5, costUsd: 0.001, finished: false, error: null, stored: 0, failed: 0, reason: null, ...over });
 const est = { scope: "file", symbols: 9, cached: 0, requests: 2, tokensIn: 1, tokensOut: 1, costUsd: 0.3, model: "m" } as const;
 
 describe("fileAiState", () => {
@@ -37,6 +37,19 @@ describe("fileAiState", () => {
   });
 });
 
+describe("a run that failed", () => {
+  it("stays until the same run goes well", () => {
+    const bad = job({ scope: "architecture", path: null, finished: true, error: "no quota" });
+    expect(troubleAfter(null, bad)).toBe(bad);
+    expect(troubleAfter(bad, job({ finished: true, stored: 3 }))).toBe(bad);
+    expect(troubleAfter(bad, { ...bad, error: null, stored: 1 })).toBe(null);
+  });
+  it("counts when only some items failed", () => {
+    const part = job({ finished: true, stored: 5, failed: 1, reason: "too long" });
+    expect(troubleAfter(null, part)).toBe(part);
+  });
+});
+
 describe("cost confirmation", () => {
   const p = (confirmCost: boolean, askAboveUsd = 1) => ({ ...DEFAULT_PREFS, confirmCost, askAboveUsd });
   it("asks before every run when costs are confirmed", () => {
@@ -57,5 +70,13 @@ describe("cost confirmation", () => {
     expect(loadPrefs(kv)).toMatchObject({ confirmCost: false, askAboveUsd: 2.5 });
     kv.setItem(PREFS_KEY, JSON.stringify({ confirmCost: "no", askAboveUsd: -1 }));
     expect(loadPrefs(kv)).toMatchObject({ confirmCost: true, askAboveUsd: 1 });
+  });
+});
+
+describe("reasonText", () => {
+  it("makes a failure a sentence", () => {
+    expect(reasonText("provider error: no quota left")).toBe("No quota left.");
+    expect(reasonText("The sign-in expired.")).toBe("The sign-in expired.");
+    expect(reasonText("")).toBe("");
   });
 });

@@ -154,7 +154,9 @@ Payload types are in `crates/iso-core/src/ipc.rs`; TypeScript bindings are gener
 | `search` | `query`, `limit?` | `SearchHit[]` | Up to four words, matched across name and path. Ranked by how well the name fits, then by use; tests, fixtures, examples and generated code come last. `Owner.method` and `Owner::method` find that method. |
 | `ai_status` / `ai_sign_in` / `ai_sign_out` | | `AiStatus` | |
 | `ai_estimate` | `scope`, `path?` | `AiEstimate` | |
-| `ai_run` | `scope`, `path?`, `budgetUsd` | `AiRunHandle` | `ai_progress: AiProgress`, `summary_ready: { path }`, `ai_job_done: { jobId, stored, failed, costUsd, error }` once per run. Scope `architecture` skips file summaries: cluster and repo passes only. |
+| `ai_run` | `scope`, `path?`, `budgetUsd` | `AiRunHandle` | `ai_progress: AiProgress`, `summary_ready: { path }`, `ai_job_done: { jobId, stored, failed, reason, costUsd, error }` once per run (`failed`: items without a usable answer, `reason`: the first cause). Scope `architecture` skips file summaries: cluster and repo passes only. |
+| `ai_texts` | `paths` (at most 80) | `AiFileTexts[]` | Stored text about these files and their functions. Reads the cache only, never calls a model. |
+| `ai_coverage` | | `AiCoverage` | How many files and folder groups have stored text, and whether the overview does. |
 | `ai_enable` | `enabled` | `AiStatus` | |
 | `ai_review` | `comparison` (as `compare` returned it) | `ReviewState` | The cached review of the change, else its estimate. Never calls a model. |
 | `ai_review_run` | `comparison`, `budgetUsd` | `ChangeReview` | One request (the review model) with the change's facts and as much of the diff as fits 40k tokens; cached by prompt hash. |

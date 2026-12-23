@@ -549,6 +549,48 @@ ipc! {
         pub modules: Vec<String>,
     }
 
+    /// Returned by `ai_texts`: what a model has written about one file. Read from the cache.
+    pub struct AiFileTexts {
+        pub path: String,
+        pub overview: Option<AiText>,
+        /// One sentence for each described function, by qualified name.
+        pub functions: Vec<AiFnText>,
+    }
+
+    pub struct AiFnText {
+        pub name: String,
+        pub text: String,
+        pub model: String,
+    }
+
+    /// Returned by `ai_coverage`: how much of the repo has text by a model.
+    pub struct AiCoverage {
+        /// Files of code that can be described.
+        pub files: u32,
+        /// Files with a stored overview or at least one described function.
+        pub files_covered: u32,
+        pub functions: u32,
+        pub functions_covered: u32,
+        pub modules: u32,
+        /// Modules with a role written by a model.
+        pub modules_covered: u32,
+        pub architecture: bool,
+    }
+
+    /// Event `ai_job_done`: an AI run ended, after all of its passes.
+    pub struct AiJobDone {
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
+        pub job_id: u64,
+        pub stored: u32,
+        /// Items that got no usable answer.
+        pub failed: u32,
+        pub cost_usd: f64,
+        /// Why the run stopped or wrote nothing.
+        pub error: Option<String>,
+        /// The first reason an item failed, also when others were written.
+        pub reason: Option<String>,
+    }
+
     /// Event `ai_progress`.
     pub struct AiProgress {
         #[cfg_attr(feature = "ts", ts(type = "number"))]

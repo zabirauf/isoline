@@ -1,184 +1,248 @@
-// AI status and sign-in. Summaries come from the reader's own Copilot account and are never
-// requested until AI is turned on for the repo; the panel says what a run would cost first.
+// The one place that says what AI is doing here. The button names the state; the panel answers,
+// in this order: what is going on, how much of the repo is described and where that text shows,
+// and what can be written next, with its cost. Nothing is sent before AI is on for the repo.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { AiCoverage } from "../ipc/bindings/AiCoverage";
 import type { AiEstimate } from "../ipc/bindings/AiEstimate";
 import type { AiScope } from "../ipc/bindings/AiScope";
 import type { AiStatus } from "../ipc/bindings/AiStatus";
-import { SCOPE_TEXT as scopeText, asksFirst, autoMaxUsd, budgetFor, type AiJob } from "../lib/aiRuns";
+import { SCOPE_TEXT, asksFirst, autoMaxUsd, budgetFor, type AiJob } from "../lib/aiRuns";
+import { aiState, coverageLines } from "../lib/aiState";
 import { getPrefs, setPrefs, subscribePrefs } from "../lib/prefs";
 import { api } from "../ipc/api";
 import { SignInDialog } from "./SignInDialog";
-import { Seg } from "./ui";
-import { fmtInt, fmtUsd, num, plural } from "../lib/format";
+import { Icon } from "./Icon";
+import { useDismiss } from "./PickList";
+import { basename, fmtInt, fmtUsd, plural } from "../lib/format";
 
-export function aiLabel(s: AiStatus | null): string {
-  if (!s) return "AI summaries";
-  if (s.signedIn) return s.enabledForRepo ? "AI summaries on" : "Turn on AI for this repo…";
-  if (s.deviceCode || s.sidecar === "starting") return "Signing in to AI…";
-  if (s.sidecar === "failed") return "AI unavailable";
-  return "Turn on AI…";
+/** Asks for the panel; with a scope, for its cost too. */
+export interface AiAsk {
+  n: number;
+  scope?: AiScope;
 }
 
-const SCOPES: { scope: AiScope; label: string; needsFile: boolean }[] = [
-  { scope: "file", label: "This file", needsFile: true },
-  { scope: "module", label: "Its module", needsFile: true },
-  { scope: "architecture", label: "Architecture", needsFile: false },
-  { scope: "repo", label: "Whole repo", needsFile: false },
-];
+export interface AiPanelProps {
+  status: AiStatus | null;
+  setStatus(s: AiStatus): void;
+  coverage: AiCoverage | null;
+  /** The file on screen, if any. */
+  filePath: string | null;
+  /** The run under way, or the one that needs a look. */
+  job: AiJob | null;
+  onRun(scope: AiScope, path: string | null, budgetUsd: number): Promise<void>;
+  onClearJob(): void;
+  ask: AiAsk;
+}
 
-export function AiPanel({ status, setStatus, filePath, job, onRun, openSignal = 0 }: { status: AiStatus | null; setStatus(s: AiStatus): void; filePath: string | null; job: AiJob | null; onRun(scope: AiScope, path: string | null, budgetUsd: number): Promise<void>; openSignal?: number }) {
+export function AiPanel({ status: s, setStatus, coverage, filePath, job, onRun, onClearJob, ask }: AiPanelProps) {
   const prefs = useSyncExternalStore(subscribePrefs, getPrefs);
-  const [scope, setScope] = useState<AiScope>("file");
   const [open, setOpen] = useState(false);
-  // Signing in happens in a dialog; the popover holds what comes after.
   const [dialog, setDialog] = useState(false);
-  const signedIn = !!status?.signedIn;
-  useEffect(() => {
-    if (!openSignal) return;
-    if (signedIn) setOpen(true);
-    else setDialog(true);
-  }, [openSignal]);
-  const [est, setEst] = useState<AiEstimate | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [est, setEst] = useState<{ scope: AiScope; path: string | null; e: AiEstimate } | null>(null);
+  const [busy, setBusy] = useState<AiScope | "status" | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  useDismiss(open, () => setOpen(false), box);
 
-  // Poll while a device-flow sign-in is pending; there is no event for it.
+  // There is no event for the end of a sign-in: ask while one is pending.
   useEffect(() => {
-    if (!status || status.signedIn || !status.deviceCode) return;
+    if (!s || s.signedIn || !s.deviceCode) return;
     const t = setInterval(() => void api.aiStatus().then(setStatus), 1000);
     return () => clearInterval(t);
-  }, [status, setStatus]);
+  }, [s, setStatus]);
+  useEffect(() => setEst(null), [filePath]);
 
-  useEffect(() => setEst(null), [filePath, scope]);
-  const scopeShown: AiScope = !filePath && (scope === "file" || scope === "module") ? "architecture" : scope;
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const run = async <T,>(f: () => Promise<T>): Promise<T | undefined> => {
-    setBusy(true);
+  const state = aiState(s, job, coverage);
+  const on = !!s?.signedIn && s.enabledForRepo;
+  const working = state.mode === "working";
+  const attempt = async (what: AiScope | "status", f: () => Promise<unknown>) => {
+    setBusy(what);
     setErr(null);
     try {
-      return await f();
+      await f();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
+  /** The cost first. A run starts at once only when the reader chose that in Settings. */
+  const price = (scope: AiScope, path: string | null) =>
+    attempt(scope, async () => {
+      const e = await api.aiEstimate(scope, path ?? undefined);
+      if (e.requests > 0 && !asksFirst(e.costUsd, prefs)) await onRun(scope, path, budgetFor(e));
+      else setEst({ scope, path, e });
+    });
 
-  const s = status;
-  const running = !!job && !job.finished;
+  useEffect(() => {
+    if (!ask.n) return;
+    setOpen(true);
+    if (ask.scope && on && !working) void price(ask.scope, ask.scope === "file" || ask.scope === "module" ? filePath : null);
+  }, [ask.n]);
+
+  const writable: { scope: AiScope; path: string | null; title: string; get: string }[] = [
+    { scope: "architecture", path: null, title: coverage?.architecture ? "Write the repo overview again" : "Repo overview", get: `What the system does, its layers, and a line about each of ${coverage ? plural(coverage.modules, "folder group") : "the folder groups"}` },
+    ...(filePath
+      ? [
+          { scope: "file" as const, path: filePath, title: basename(filePath), get: "What the file does and a line about each function" },
+          { scope: "module" as const, path: filePath, title: `Files around ${basename(filePath)}`, get: "The same for every file of its folder group" },
+        ]
+      : []),
+    { scope: "repo", path: null, title: "The whole repo", get: "Every file and function, and the overview" },
+  ];
+
   return (
     <div className="ai" ref={box}>
-      <button type="button" className={`iso-btn ai-btn${s?.signedIn && s.enabledForRepo ? " on" : ""}`} aria-expanded={open} aria-haspopup="dialog" onClick={() => (signedIn ? setOpen(!open) : setDialog(true))}>
-        {aiLabel(s)}
-        {running && job.total > 0 ? ` · ${job.done} / ${job.total}` : ""}
+      <button type="button" className={`ai-btn m-${state.mode}`} aria-expanded={open} aria-haspopup="dialog" title={state.detail} onClick={() => setOpen(!open)}>
+        {working || state.mode === "signingIn" ? <span className="spinner" aria-hidden="true" /> : <Icon name="spark" size={14} />}
+        <span aria-live="polite">{state.label}</span>
       </button>
       {open && s && (
-        <div className="popover ai-pop" role="dialog" aria-label="AI summaries">
-          <div className="eyebrow">AI summaries</div>
-          {s.mock && <p className="caption">Mock backend: nothing leaves this machine.</p>}
+        <div className="popover ai-pop" role="dialog" aria-label="AI descriptions">
+          <header>
+            <h2>AI descriptions</h2>
+            {s.signedIn && (
+              <button type="button" className="switch" role="switch" aria-checked={s.enabledForRepo} disabled={!!busy} onClick={() => void attempt("status", () => api.aiEnable(!s.enabledForRepo).then(setStatus))}>
+                <i aria-hidden="true" />
+                {s.enabledForRepo ? "On for this repo" : "Off for this repo"}
+              </button>
+            )}
+          </header>
+
+          {state.mode === "failed" || state.mode === "partly" ? (
+            <div className="ai-bad" role="alert">
+              <p>{state.detail}</p>
+              <div className="row-btns">
+                {job && (
+                  <button type="button" className="iso-btn" disabled={!!busy || !on} onClick={() => void price(job.scope, job.path)}>
+                    Try again
+                  </button>
+                )}
+                <button type="button" className="iso-btn quiet" onClick={onClearJob}>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          ) : working && job ? (
+            <div className="ai-now" role="status">
+              <p>{state.detail}</p>
+              <span className={`pbar${job.total ? "" : " indet"}`}>
+                <span style={job.total ? { width: `${(job.done / job.total) * 100}%` } : undefined} />
+              </span>
+            </div>
+          ) : job?.finished ? (
+            <p className="ai-good" role="status">
+              <Icon name="check" size={14} /> Wrote {plural(job.stored, "description")} about {job.path ? basename(job.path) : SCOPE_TEXT[job.scope]} for {fmtUsd(job.costUsd)}.
+            </p>
+          ) : on ? null : (
+            <p>
+              {state.mode === "signedOut" ? "A model can describe files, functions and folders in plain words. It uses your own GitHub Copilot account, and only after you turn it on for a repo. " : ""}
+              {state.detail}
+            </p>
+          )}
           {!s.signedIn && (
             <button
               type="button"
-              className="iso-btn"
+              className="iso-btn primary"
               onClick={() => {
                 setOpen(false);
                 setDialog(true);
               }}
             >
-              Sign in with GitHub…
+              {s.deviceCode ? "Show the sign-in code" : "Sign in with GitHub"}
             </button>
           )}
-          {s.signedIn && (
-            <>
-              <p>
-                Signed in as <code>{s.user}</code>. {plural(s.models.length, "model")} available.
-              </p>
-              <button type="button" className="iso-btn" aria-pressed={s.enabledForRepo} disabled={busy} onClick={() => run(() => api.aiEnable(!s.enabledForRepo).then(setStatus))}>
-                Use AI for this repo
-              </button>
-              {s.enabledForRepo && (
-                <div className="ai-file">
-                  <label className="ai-check">
-                    <input type="checkbox" checked={prefs.aiAuto} onChange={(e) => setPrefs({ aiAuto: e.target.checked })} />
-                    Summarize files as I open them (up to {fmtUsd(autoMaxUsd(prefs))} each)
-                  </label>
-                  <div className="caption">Summarize now</div>
-                  <Seg label="What to summarize" value={scopeShown} options={SCOPES.filter((x) => !x.needsFile || filePath).map((x) => [x.scope, x.label] as [AiScope, string])} onChange={setScope} />
-                  {!est ? (
-                    <button
-                      type="button"
-                      className="iso-btn"
-                      disabled={busy || running}
-                      onClick={() =>
-                        run(async () => {
-                          const target = scopeShown === "repo" || scopeShown === "architecture" ? null : filePath;
-                          const e = await api.aiEstimate(scopeShown, target ?? undefined);
-                          // Costs not confirmed: start at once, unless it is over the limit.
-                          if (!prefs.confirmCost && e.requests > 0 && !asksFirst(e.costUsd, prefs)) await onRun(scopeShown, target, budgetFor(e));
-                          else setEst(e);
-                        })
-                      }
-                    >
-                      {busy ? (prefs.confirmCost ? "Estimating…" : "Starting…") : prefs.confirmCost ? "Estimate the cost" : "Summarize"}
-                    </button>
-                  ) : (
-                    <>
-                      {!prefs.confirmCost && est.requests > 0 && <p className="caption">Over your limit of {fmtUsd(prefs.askAboveUsd)} for runs without asking.</p>}
-                      <p className="caption">
-                        {plural(est.symbols, "item")}, {fmtInt(est.cached)} cached · {plural(est.requests, "request")} · {fmtInt(num(est.tokensIn))} tokens in, {fmtInt(num(est.tokensOut))} out · about {fmtUsd(est.costUsd)} with {est.model}
-                      </p>
-                      <button
-                        type="button"
-                        className="iso-btn primary"
-                        disabled={busy || running || est.requests === 0}
-                        onClick={() =>
-                          run(async () => {
-                            await onRun(scopeShown, scopeShown === "repo" || scopeShown === "architecture" ? null : filePath, budgetFor(est));
-                            setEst(null);
-                          })
-                        }
-                      >
-                        {est.requests === 0 ? "Everything is cached" : `Summarize · up to ${fmtUsd(budgetFor(est))}`}
-                      </button>
-                    </>
-                  )}
-                  {job && (
-                    <p className="caption" aria-live="polite">
-                      {job.finished
-                        ? job.error
-                          ? `Stopped (${scopeText[job.scope]}): ${job.error}`
-                          : `Done (${scopeText[job.scope]}): ${plural(job.stored, "summary", "summaries")}, ${fmtUsd(job.costUsd)}`
-                        : `Writing summaries for ${scopeText[job.scope]}${job.total > 0 ? ` · ${job.done} / ${job.total}` : "…"} · ${fmtUsd(job.costUsd)} so far`}
-                    </p>
-                  )}
-                </div>
-              )}
-              <button type="button" className="iso-btn quiet" disabled={busy} onClick={() => run(() => api.aiSignOut().then(setStatus))}>
-                Sign out
-              </button>
-            </>
+
+          {coverage && (
+            <section aria-label="What is described">
+              <h3>{coverage.filesCovered || coverage.modulesCovered || coverage.architecture ? "Described so far, and where it shows" : "Nothing is described yet. This is where it would show"}</h3>
+              <ul className="ai-cov">
+                {coverageLines(coverage).map((l) => (
+                  <li key={l.what}>
+                    <b>{l.what}</b>
+                    <span className="n">{l.of === 1 ? (l.done ? "written" : "not written") : `${fmtInt(l.done)} of ${fmtInt(l.of)}`}</span>
+                    <span className="pbar" aria-hidden="true">
+                      <span style={{ width: `${l.done ? Math.max(2, (l.done / Math.max(1, l.of)) * 100) : 0}%` }} />
+                    </span>
+                    <span className="caption">{l.where}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
-          {err && <p className="err">{err}</p>}
+
+          {on && (
+            <section aria-label="Write more">
+              <h3>Write more</h3>
+              <ul className="ai-write">
+                {writable.map((w) => {
+                  const e = est?.scope === w.scope ? est.e : null;
+                  return (
+                    <li key={w.scope}>
+                      <div>
+                        <b>{w.title}</b>
+                        <span className="caption">{w.get}</span>
+                        {e && (
+                          <span className="caption" role="status">
+                            {e.requests === 0
+                              ? "All of it is written already."
+                              : `${prefs.confirmCost ? "" : `Over your limit of ${fmtUsd(prefs.askAboveUsd)}. `}About ${fmtUsd(e.costUsd)}: ${plural(e.symbols - e.cached, "description")} in ${plural(e.requests, "request")} to ${e.model}. It stops at ${fmtUsd(budgetFor(e))}.`}
+                          </span>
+                        )}
+                      </div>
+                      {e && e.requests > 0 ? (
+                        <button
+                          type="button"
+                          className="iso-btn primary"
+                          disabled={!!busy || working}
+                          onClick={() => {
+                            const go = est!;
+                            setEst(null);
+                            void attempt(go.scope, () => onRun(go.scope, go.path, budgetFor(go.e)));
+                          }}
+                        >
+                          Write it
+                        </button>
+                      ) : (
+                        !e && (
+                          <button type="button" className="iso-btn" disabled={!!busy || working} onClick={() => void price(w.scope, w.path)}>
+                            {busy === w.scope ? "Checking…" : prefs.confirmCost ? "See the cost" : "Write it"}
+                          </button>
+                        )
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              <label className="ai-check">
+                <input type="checkbox" checked={prefs.aiAuto} onChange={(e) => setPrefs({ aiAuto: e.target.checked })} />
+                Describe a file when I open it, if it costs {fmtUsd(autoMaxUsd(prefs))} or less
+              </label>
+            </section>
+          )}
+          {err && (
+            <p className="err" role="alert">
+              {err}
+            </p>
+          )}
+          {(s.signedIn || s.mock) && (
+            <footer>
+              <span className="caption">
+                {s.signedIn && <>Signed in as {s.user}. </>}
+                {s.mock && "Test mode: no model is called and nothing leaves this computer."}
+              </span>
+              {s.signedIn && (
+                <button type="button" className="link-quiet" disabled={!!busy} onClick={() => void attempt("status", () => api.aiSignOut().then(setStatus))}>
+                  Sign out
+                </button>
+              )}
+            </footer>
+          )}
         </div>
       )}
       <SignInDialog
         open={dialog}
-        status={status}
+        status={s}
         setStatus={setStatus}
         onClose={(then) => {
           setDialog(false);

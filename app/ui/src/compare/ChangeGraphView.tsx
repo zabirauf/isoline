@@ -26,7 +26,7 @@ export function ChangeGraphView({ modules, edges, info, selected, onSelect }: { 
   const maxLines = Math.max(1, ...modules.map((m) => m.additions + m.deletions));
   const nameFit = useMemo(() => measure('600 12.5px "IBM Plex Sans", system-ui, sans-serif'), []);
   const byId = useMemo(() => new Map(g.nodes.map((n) => [n.id, n])), [g]);
-  if (g.nodes.length === 0) return <p className="caption cg-empty">No module has changed files.</p>;
+  if (g.nodes.length === 0) return <p className="caption cg-empty">No folder group has changed files.</p>;
 
   const nodePeek = (n: CGNode) => () => ({
     kind: "text" as const,
@@ -118,7 +118,7 @@ export function ChangeGraphView({ modules, edges, info, selected, onSelect }: { 
           );
         })}
       </svg>
-      {g.hidden > 0 && <p className="caption">The {fmtInt(modules.length - g.hidden)} most changed of {plural(modules.length, "module")} are shown.</p>}
+      {g.hidden > 0 && <p className="caption">The {fmtInt(modules.length - g.hidden)} most changed of {plural(modules.length, "folder group")} are shown.</p>}
     </div>
   );
 }
@@ -136,7 +136,7 @@ export function ChangeGraphLegend() {
         <i className="lg-line cg-more" /> import count changed
       </span>
       <span>
-        <i className="lg-box" /> unchanged module
+        <i className="lg-box" /> unchanged group
       </span>
     </div>
   );

@@ -73,7 +73,7 @@ export function fileFacts(view: FactsView): string[] {
   const out: string[] = [];
   const fns = view.functions.filter((f) => !f.test);
   const parts = [fns.length ? plural(fns.length, "function") : "", view.types.length ? plural(view.types.length, "type") : ""].filter(Boolean);
-  if (parts.length) out.push(`${parts.join(" and ")} in ${plural(view.lines, "line")}.`);
+  if (parts.length) out.push(`${parts.join(" and ")}.`);
   const top = view.usedBy.symbols.filter((s) => s.files > 0).slice(0, 3);
   if (top.length) {
     const names = top.map((s) => `${s.name} (${plural(s.files, "file")})`);

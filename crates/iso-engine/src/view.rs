@@ -1195,6 +1195,8 @@ fn param_type(signature: &str, name: &str) -> Option<String> {
 /// Supplies cached model output to file views. Implemented by the AI layer.
 pub trait AiHook: Send + Sync {
     fn cached(&self, row: &FileRow, facts: &FileFacts, flows: &[FlowUnit]) -> CachedAi;
+    /// Which answers are stored, to count how much of the repo is described.
+    fn stored(&self) -> iso_ai::Stored;
 }
 
 /// Packs a tree into parallel arrays, depth first, parents before children.

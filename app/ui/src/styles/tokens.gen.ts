@@ -2,12 +2,12 @@
 export type ColorToken = "bg" | "surface" | "ink" | "muted" | "line" | "grid" | "accent" | "accent-soft" | "user" | "user-soft" | "ext" | "ext-soft" | "method" | "method-soft" | "cond" | "cond-soft" | "loop" | "loop-soft" | "try" | "try-soft" | "warn" | "warn-soft" | "code-bg" | "tok-kw" | "tok-str" | "tok-num" | "tok-type" | "tok-com";
 export type ThemeColors = Record<ColorToken, string>;
 export const LIGHT: ThemeColors = {
-  "bg": "#f3f4f7",
+  "bg": "#f4f5f8",
   "surface": "#ffffff",
   "ink": "#17202c",
-  "muted": "#5b6676",
-  "line": "#dce0e7",
-  "grid": "#e7eaef",
+  "muted": "#566173",
+  "line": "#d8dde6",
+  "grid": "#e9ecf1",
   "accent": "#2753c4",
   "accent-soft": "#e5ebfa",
   "user": "#b06800",
@@ -24,7 +24,7 @@ export const LIGHT: ThemeColors = {
   "try-soft": "#eef0f4",
   "warn": "#b3401c",
   "warn-soft": "#fbe9e3",
-  "code-bg": "#f7f8fa",
+  "code-bg": "#f8f9fb",
   "tok-kw": "#9c2f74",
   "tok-str": "#2c7a4b",
   "tok-num": "#a95500",
@@ -32,12 +32,12 @@ export const LIGHT: ThemeColors = {
   "tok-com": "#87909d"
 };
 export const DARK: ThemeColors = {
-  "bg": "#11151b",
-  "surface": "#191e26",
+  "bg": "#0f141b",
+  "surface": "#171d27",
   "ink": "#e3e7ed",
-  "muted": "#98a2b1",
-  "line": "#2a313c",
-  "grid": "#1d232c",
+  "muted": "#9ba6b6",
+  "line": "#2c3543",
+  "grid": "#1f2733",
   "accent": "#7f9ff2",
   "accent-soft": "#1e2944",
   "user": "#e4a548",
@@ -54,7 +54,7 @@ export const DARK: ThemeColors = {
   "try-soft": "#20252f",
   "warn": "#f08a68",
   "warn-soft": "#3a211a",
-  "code-bg": "#141920",
+  "code-bg": "#121821",
   "tok-kw": "#e58ac4",
   "tok-str": "#8ecf9d",
   "tok-num": "#efb070",

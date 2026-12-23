@@ -37,7 +37,7 @@ pub use cache::AiCache;
 pub use engine::{
     AiEngine, AiSettings, CachedFile, ClusterReport, Estimate, FileInput, FullReport, ItemError,
     ModuleInput, ModuleSummary, Pass, PassEstimate, Progress, RepoFlow, RepoLayer, RepoOverview,
-    RepoReport, RunReport,
+    RepoReport, RunReport, Stored,
 };
 pub use mock::MockProvider;
 pub use palette::{ModuleColor, PALETTE};

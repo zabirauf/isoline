@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -134,6 +134,30 @@ impl AiCache {
         .optional()
         .ok()
         .flatten()
+    }
+
+    /// The content hashes of every answer of one kind, in one query: for counting what is
+    /// stored without a lookup for each item.
+    pub fn hashes(&self, model: &str, kind: &str) -> HashSet<String> {
+        let salt = self.salts.read().get(kind).map(|s| format!("~p{s}"));
+        let conn = self.conn.lock();
+        let read = || -> rusqlite::Result<HashSet<String>> {
+            let mut st = conn.prepare_cached(
+                "SELECT content_hash FROM ai_cache
+                 WHERE prompt_version = ?1 AND model = ?2 AND kind = ?3",
+            )?;
+            let rows = st.query_map(params![PROMPT_VERSION, model, kind], |r| {
+                r.get::<_, String>(0)
+            })?;
+            Ok(rows
+                .filter_map(|h| h.ok())
+                .filter_map(|h| match &salt {
+                    Some(s) => h.strip_suffix(s.as_str()).map(str::to_string),
+                    None => (!h.contains("~p")).then_some(h),
+                })
+                .collect())
+        };
+        read().unwrap_or_default()
     }
 
     /// Whether an answer is stored.

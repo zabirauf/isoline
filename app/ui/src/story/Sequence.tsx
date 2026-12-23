@@ -7,6 +7,8 @@ import { SCREEN } from "./paint";
 
 export interface SequenceProps {
   seq: Seq;
+  /** Where the reader left it. */
+  startAt: { top: number; left: number } | null;
   name: (id: string) => string;
   current: string | null;
   lit: (r: PlacedRow) => boolean;
@@ -49,10 +51,17 @@ export function Sequence(p: SequenceProps) {
   const [from, to] = rowsIn(layout.rows, top, bottom);
   const steps = useMemo(() => layout.rows.filter(isStep), [layout]);
 
+  const startAt = useRef(p.startAt);
   // Bring the current row into view when the keyboard or another drawing moved it.
   useLayoutEffect(() => {
     const el = box.current;
     const r = p.current ? layout.rows.find((x) => x.id === p.current) : null;
+    if (el && size.w && startAt.current) {
+      el.scrollTop = startAt.current.top;
+      el.scrollLeft = startAt.current.left;
+      startAt.current = null;
+      return;
+    }
     if (!el || !r || !size.w) return;
     const y = r.y + HEAD_H;
     if (y < el.scrollTop + HEAD_H + 8) el.scrollTop = Math.max(0, y - HEAD_H - 60);

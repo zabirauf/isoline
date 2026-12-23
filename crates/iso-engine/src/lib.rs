@@ -32,7 +32,7 @@ mod story;
 mod view;
 mod watch;
 
-pub use ai::AiLayer;
+pub use ai::{AiLayer, job_done};
 pub use indexer::IndexReport;
 pub use precise::PreciseReport;
 pub use view::{AiHook, CachedAi};

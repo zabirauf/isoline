@@ -6,11 +6,12 @@ import type { AiEstimate } from "../ipc/bindings/AiEstimate";
 import type { AiScope } from "../ipc/bindings/AiScope";
 import type { AiStatus } from "../ipc/bindings/AiStatus";
 import type { FileView } from "../ipc/bindings/FileView";
-import { api, type AiJobDone } from "../ipc/api";
+import type { AiJobDone } from "../ipc/bindings/AiJobDone";
+import { api } from "../ipc/api";
 import { getPrefs, type Prefs } from "./prefs";
 
 /** What a run covers, in words. */
-export const SCOPE_TEXT: Record<AiScope, string> = { file: "this file", module: "this module", repo: "the repo", architecture: "the architecture" };
+export const SCOPE_TEXT: Record<AiScope, string> = { file: "this file", module: "this module", repo: "the repo", architecture: "the repo overview" };
 
 /** The largest estimate a file is summarized at without asking. */
 export const AUTO_MAX_USD = 0.05;
@@ -32,8 +33,12 @@ export interface AiJob {
   total: number;
   costUsd: number;
   finished: boolean;
+  /** Why the run stopped or wrote nothing. */
   error: string | null;
   stored: number;
+  /** Items without a usable answer, and the first reason: also when others were written. */
+  failed: number;
+  reason: string | null;
 }
 
 /** What the open file's summary line shows. */
@@ -62,8 +67,23 @@ export function fileAiState(view: FileView | null, status: AiStatus | null, job:
   return { kind: "none" };
 }
 
+/** A failure as a sentence: "provider error: no quota left" reads "No quota left." */
+export function reasonText(e: string): string {
+  const t = e.replace(/^(provider )?error: */i, "").trim();
+  return t && t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
+}
+
+/** The failure to keep showing once `done` has ended. */
+export function troubleAfter(old: AiJob | null, done: AiJob): AiJob | null {
+  if (done.error || done.failed > 0) return done;
+  return old && old.scope === done.scope && old.path === done.path ? null : old;
+}
+
 export function useAiRuns({ status, view, repoRoot, auto }: { status: AiStatus | null; view: FileView | null; repoRoot: string | null; auto: boolean }) {
   const [job, setJob] = useState<AiJob | null>(null);
+  /** The last run that failed, whole or in part. It stays until it is dismissed or done again:
+      a later run that goes well must not hide it. */
+  const [trouble, setTrouble] = useState<AiJob | null>(null);
   const [check, setCheck] = useState<Check | null>(null);
   const jobRef = useRef<AiJob | null>(null);
   jobRef.current = job;
@@ -76,7 +96,7 @@ export function useAiRuns({ status, view, repoRoot, auto }: { status: AiStatus |
     if (j.jobId == null) return j;
     const p = progressOf.current.get(j.jobId);
     const d = doneOf.current.get(j.jobId);
-    return { ...j, ...(p ?? {}), ...(d ? { finished: true, error: d.error, stored: d.stored, costUsd: d.costUsd } : {}) };
+    return { ...j, ...(p ?? {}), ...(d ? { finished: true, error: d.error, stored: d.stored, failed: d.failed, reason: d.reason, costUsd: d.costUsd } : {}) };
   }, []);
 
   useEffect(() => {
@@ -93,16 +113,21 @@ export function useAiRuns({ status, view, repoRoot, auto }: { status: AiStatus |
     return () => offs.forEach((p) => void p.then((off) => off()));
   }, [apply]);
 
+  useEffect(() => {
+    if (job?.finished) setTrouble((t) => troubleAfter(t, job));
+  }, [job]);
+
   const on = !!status?.signedIn && !!status.enabledForRepo;
   useEffect(() => {
     checked.current.clear();
     setCheck(null);
+    setTrouble(null);
   }, [repoRoot, on]);
 
   const run = useCallback(
     async (scope: AiScope, path: string | null, budgetUsd: number) => {
       if (jobRef.current && !jobRef.current.finished) throw new Error("Another AI run is still going.");
-      const pending: AiJob = { jobId: null, scope, path, done: 0, total: 0, costUsd: 0, finished: false, error: null, stored: 0 };
+      const pending: AiJob = { jobId: null, scope, path, done: 0, total: 0, costUsd: 0, finished: false, error: null, stored: 0, failed: 0, reason: null };
       setJob(pending);
       try {
         const h = await api.aiRun(scope, path ?? undefined, budgetUsd);
@@ -142,6 +167,12 @@ export function useAiRuns({ status, view, repoRoot, auto }: { status: AiStatus |
 
   return {
     job,
+    /** For the AI control: the run under way, or else the one that needs a look. */
+    shown: busy ? job : (trouble ?? job),
+    clear: useCallback(() => {
+      setTrouble(null);
+      setJob((j) => (j?.finished ? null : j));
+    }, []),
     fileAi: fileAiState(view, status, job, check),
     run,
     /** Summarize the open file now (the line's button, or Try again). */

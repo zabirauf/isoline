@@ -48,7 +48,7 @@ async function run(label) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: dpr });
   await ctx.addInitScript(() => {
-    localStorage.setItem("isoline.prefs.v1", JSON.stringify({ hintSeen: true, flowKeySeen: true, aiNoticeHidden: true }));
+    localStorage.setItem("isoline.prefs.v1", JSON.stringify({ guideSeen: true, files: true }));
     const w = window;
     w.__long = [];
     w.__lag = [];
@@ -119,12 +119,13 @@ async function run(label) {
       const name = (await row.getAttribute("title"))?.split(" · ")[0];
       const t2 = Date.now();
       await row.click();
-      await page.waitForFunction((n) => document.querySelector("header.top")?.textContent?.includes(n.split("/").pop()), name, { timeout: 30000 }).catch(() => {});
+      await page.waitForFunction((n) => document.querySelector(".crumbs")?.textContent?.includes(n.split("/").pop()), name, { timeout: 30000 }).catch(() => {});
       lat.open.push(Date.now() - t2);
     }
     if (round % 3 === 0) {
       await f.fill("");
-      await page.getByRole("button", { name: /^Isoline$|^Home$/ }).first().click().catch(() => {});
+      await page.locator(".repo-menu button").click().catch(() => {});
+      await page.getByRole("menuitem", { name: /About this repo/ }).click().catch(() => {});
     }
     const canvas = page.locator(".mmap-canvas");
     if (await canvas.count()) {

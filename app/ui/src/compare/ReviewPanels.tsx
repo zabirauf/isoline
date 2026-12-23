@@ -64,7 +64,7 @@ export function ReviewPanel({ result, ai, onOpenAi, onReveal, review, setReview 
   return (
     <section className="panel review-panel" aria-labelledby="review-h" aria-busy={busy}>
       <div className="cmp-ph">
-        <div className="display-heading" id="review-h">
+        <div className="panel-h" id="review-h">
           Review
         </div>
         <span className="caption">what the change does and what to look at</span>
@@ -100,7 +100,7 @@ export function ReviewPanel({ result, ai, onOpenAi, onReveal, review, setReview 
         </>
       ) : !on ? (
         <div className="review-actions">
-          <span className="muted">A model can summarize this change, list the risks and checks to look at, and say what changed in each module.</span>
+          <span className="muted">A model can summarize this change, list the risks and checks to look at, and say what changed in each folder group.</span>
           <button type="button" className="link-quiet accentish" onClick={onOpenAi}>
             Turn on AI…
           </button>
@@ -151,10 +151,10 @@ export function ModuleChanges({ result, info, review, selected, onSelect }: { re
   return (
     <section className="panel" aria-labelledby="bymod-h">
       <div className="cmp-ph">
-        <div className="display-heading" id="bymod-h">
-          By module
+        <div className="panel-h" id="bymod-h">
+          By folder group
         </div>
-        <span className="caption">click a module to list its files</span>
+        <span className="caption">click a group to list its files</span>
       </div>
       <ul className="bymod">
         {result.modules.map((m) => {
@@ -208,10 +208,10 @@ export function DependencyChanges({ result, info, onSelectModule, onOpenFileChan
   return (
     <section className="panel" aria-labelledby="deps-h">
       <div className="cmp-ph">
-        <div className="display-heading" id="deps-h">
+        <div className="panel-h" id="deps-h">
           Dependencies
         </div>
-        <span className="caption">links between modules and packages that the change adds or removes</span>
+        <span className="caption">links between folder groups and packages that the change adds or removes</span>
       </div>
       {added.length + removed.length + changed.length > 0 && (
         <ul className="deplist">

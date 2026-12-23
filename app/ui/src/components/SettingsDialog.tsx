@@ -1,4 +1,4 @@
-// Settings: the model each AI task uses and, under Advanced, the system prompt each task
+// Settings: appearance and the guide, then the model each AI task uses and, under Advanced, the system prompt each task
 // starts with. Saved for every repo; the next request uses them. Also opens the developer
 // panel.
 import { useEffect, useRef, useState } from "react";
@@ -9,13 +9,15 @@ import type { AiTask } from "../ipc/bindings/AiTask";
 import { api } from "../ipc/api";
 import { fmtInt, fmtUsd } from "../lib/format";
 import { getPrefs, setPrefs } from "../lib/prefs";
+import type { ThemeChoice } from "../lib/theme";
+import { Icon } from "./Icon";
 import { Seg } from "./ui";
 
 export const TASK_TEXT: Record<AiTask, { name: string; help: string }> = {
-  summaries: { name: "Summaries", help: "Function, type and file summaries. Many small requests: a fast, low-cost model fits." },
-  modules: { name: "Module names", help: "The name, role and color of each module. One request per module." },
-  architecture: { name: "Architecture", help: "The architecture overview, layers and major flows. One request." },
-  review: { name: "Change review", help: "The review of a change or pull request in Compare. One request per change." },
+  summaries: { name: "File descriptions", help: "What files, functions and types do. Many small requests: a fast, low-cost model fits." },
+  modules: { name: "Folder groups", help: "The name and role of each folder group. One request each." },
+  architecture: { name: "Repo overview", help: "What the system does, its layers and major paths. One request." },
+  review: { name: "Change review", help: "The review of a branch or pull request in Changes. One request each." },
 };
 
 interface Draft {
@@ -38,7 +40,7 @@ const draftOf = (c: AiConfig): Draft => ({
 const usd = (x: number) => "$" + (Number.isInteger(x) ? String(x) : x.toFixed(2));
 const price = (m: AiModel) => `${usd(m.inputPerM)} in · ${usd(m.outputPerM)} out`;
 
-export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { open: boolean; onClose(): void; ai: AiStatus | null; onSignIn: (() => void) | null; onOpenDev(): void }) {
+export function SettingsDialog({ open, onClose, ai, theme, onTheme, onGuide, onSignIn, onOpenDev }: { open: boolean; theme: ThemeChoice; onTheme(t: ThemeChoice): void; /** Null while no repo is open. */ onGuide: (() => void) | null; onClose(): void; ai: AiStatus | null; onSignIn: (() => void) | null; onOpenDev(): void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [cfg, setCfg] = useState<AiConfig | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -122,15 +124,33 @@ export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { ope
         <div className="settings-body">
           <div className="settings-head">
             <h2 id="settings-title">Settings</h2>
-            <button type="button" className="iso-btn quiet" aria-label="Close settings" onClick={close}>
-              ×
+            <button type="button" className="icon-btn" aria-label="Close settings" onClick={close}>
+              <Icon name="close" />
             </button>
           </div>
           <div className="settings-scroll">
-            <section className="settings-sec" aria-labelledby="set-models">
-              <div className="eyebrow" id="set-models">
-                AI models
+            <section className="settings-sec" aria-labelledby="set-look">
+              <h3 id="set-look">Appearance</h3>
+              <div className="set-row">
+                <Seg
+                  label="Appearance"
+                  value={theme}
+                  onChange={onTheme}
+                  options={[
+                    ["system", "Same as the system"],
+                    ["light", "Light"],
+                    ["dark", "Dark"],
+                  ]}
+                />
+                {onGuide && (
+                  <button type="button" className="iso-btn" onClick={onGuide}>
+                    <Icon name="play" size={14} /> Show me around
+                  </button>
+                )}
               </div>
+            </section>
+            <section className="settings-sec" aria-labelledby="set-models">
+              <h3 id="set-models">AI models</h3>
               <p className="caption">Each task sends its own requests. Prices are in USD per million tokens. The settings apply to every repo.</p>
               {cfg && !cfg.modelsListed && (
                 <p className="signin-note">
@@ -175,7 +195,7 @@ export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { ope
                           {t.task === "modules" && (
                             <label className="ai-check">
                               <input type="checkbox" checked={draft.economy} onChange={(e) => set((d) => ({ ...d, economy: e.target.checked }))} />
-                              Use the summaries model (lower cost)
+                              Use the model for file descriptions (lower cost)
                             </label>
                           )}
                           {!locked && value !== t.defaultModel && ids.includes(t.defaultModel) && (
@@ -192,9 +212,7 @@ export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { ope
             </section>
 
             <section className="settings-sec" aria-labelledby="set-cost">
-              <div className="eyebrow" id="set-cost">
-                Costs
-              </div>
+              <h3 id="set-cost">Costs</h3>
               {draft && (
                 <>
                   <label className="ai-check set-adv">
@@ -203,8 +221,8 @@ export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { ope
                   </label>
                   <p className="caption">
                     {draft.confirmCost
-                      ? `Each run shows its estimate first and starts when you confirm it. Files that cost less than ${fmtUsd(0.05)} are summarized when they open.`
-                      : "Runs start at once, without a step to confirm the cost. Every run still has a budget of twice its estimate, and files are summarized when they open up to the limit below."}
+                      ? `Each run shows its estimate first and starts when you confirm it. Files that cost less than ${fmtUsd(0.05)} are described when they open.`
+                      : "Runs start at once, without a step to confirm the cost. Every run still has a budget of twice its estimate, and files are described when they open up to the limit below."}
                   </p>
                   {!draft.confirmCost && (
                     <label className="set-limit">
@@ -253,9 +271,7 @@ export function SettingsDialog({ open, onClose, ai, onSignIn, onOpenDev }: { ope
             </section>
 
             <section className="settings-sec" aria-labelledby="set-dev">
-              <div className="eyebrow" id="set-dev">
-                Developer
-              </div>
+              <h3 id="set-dev">Developer</h3>
               <div className="set-row">
                 <span className="caption">Model requests with their prompts and answers, backend calls with their times, events, and app state.</span>
                 <button type="button" className="iso-btn" onClick={onOpenDev}>

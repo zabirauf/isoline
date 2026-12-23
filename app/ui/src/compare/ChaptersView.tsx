@@ -10,6 +10,8 @@ import type { Comparison } from "../ipc/bindings/Comparison";
 import type { FileChange } from "../ipc/bindings/FileChange";
 import { comparisonKey, filesOf, impactOf, isRead, loadReading, matchesFilter, readCount, saveReading, setRead, startChapter, whyParts, type Reading } from "../lib/chapters";
 import { basename, fmtInt, plural } from "../lib/format";
+import { useAiTexts } from "../lib/aiTexts";
+import { Icon } from "../components/Icon";
 import { Seg } from "../components/ui";
 import { ChangeBadge } from "./FileList";
 import { ChapterFile, type DiffMemory } from "./ChapterFile";
@@ -150,6 +152,7 @@ export function ChaptersView({ result, story, stale, canOpen, onOpenFile }: { re
     return () => document.removeEventListener("keydown", on);
   }, []);
 
+  const texts = useAiTexts(useMemo(() => files.slice(0, limit).filter((f) => f.change !== "deleted").map((f) => f.path), [files, limit]));
   const next = chapters[index + 1];
   const allRead = chapterDone === files.length;
   const nextUnread = chapters.findIndex((c, i) => i !== index && readCount(reading.marks, filesOf(c, byPath)) < c.files.length);
@@ -171,28 +174,17 @@ export function ChaptersView({ result, story, stale, canOpen, onOpenFile }: { re
             {chapters.map((c, i) => matchesFilter(c, query) && <TocItem key={c.id} chapter={c} n={i + 1} files={i === index ? files : filesOf(c, byPath)} reading={reading} on={i === index} current={current} onPick={() => go(i)} onFile={showFile} />)}
             {query && !chapters.some((c) => matchesFilter(c, query)) && <li className="caption chp-none">No chapter matches.</li>}
           </ol>
-          <div className="chp-keys caption">
-            <span>
-              <kbd>[</kbd> <kbd>]</kbd> chapter
-            </span>
-            <span>
-              <kbd>j</kbd> <kbd>k</kbd> file
-            </span>
-            <span>
-              <kbd>m</kbd> read
-            </span>
-          </div>
         </nav>
       )}
       <div className="chp-main">
         <div className="chp-tools">
           {!one && (
             <>
-              <button type="button" className="iso-btn" disabled={index === 0} onClick={() => go(index - 1)} title="Previous chapter ([)" aria-label="Previous chapter">
-                ‹
+              <button type="button" className="icon-btn" disabled={index === 0} onClick={() => go(index - 1)} title="Previous chapter ([)" aria-label="Previous chapter">
+                <Icon name="back" />
               </button>
-              <button type="button" className="iso-btn" disabled={!next} onClick={() => go(index + 1)} title="Next chapter (])" aria-label="Next chapter">
-                ›
+              <button type="button" className="icon-btn" disabled={!next} onClick={() => go(index + 1)} title="Next chapter (])" aria-label="Next chapter">
+                <Icon name="forward" />
               </button>
               <span className="chp-pos" aria-live="polite">
                 Chapter {index + 1} of {chapters.length}
@@ -239,7 +231,7 @@ export function ChaptersView({ result, story, stale, canOpen, onOpenFile }: { re
             <ChapterMap key={chapter.id} chapter={chapter} impactOf={(s) => impactOf(s, result.impact, byPath)} onSymbol={showSymbol} onOpenFile={onOpenFile} />
           </header>
           {files.slice(0, limit).map((f) => (
-            <ChapterFile key={f.path} file={f} base={result.mergeBase ?? result.base.sha} head={result.head.sha} root={page} memory={memory} changesOnly={changesOnly} read={isRead(reading.marks, f)} marks={marks} current={!one && f.path === current} reveal={reveal?.path === f.path ? reveal : null} canOpen={canOpen} onRead={markFile} onOpenFile={onOpenFile} />
+            <ChapterFile key={f.path} file={f} base={result.mergeBase ?? result.base.sha} head={result.head.sha} root={page} memory={memory} changesOnly={changesOnly} read={isRead(reading.marks, f)} marks={marks} current={!one && f.path === current} reveal={reveal?.path === f.path ? reveal : null} canOpen={canOpen} says={texts.file(f.path)} onRead={markFile} onOpenFile={onOpenFile} />
           ))}
           {files.length > limit && (
             <button type="button" className="iso-btn-reveal chp-morefiles" onClick={() => setLimit(limit + FILES_PAGE)}>
@@ -294,7 +286,7 @@ function TocItem({ chapter, n, files, reading, on, current, onPick, onFile }: { 
     <li className={`chp-item${on ? " on" : ""}${all ? " done" : ""}`}>
       <button type="button" className="chp-pick" aria-current={on ? "step" : undefined} onClick={onPick}>
         <span className="chp-n" aria-hidden="true">
-          {all ? "✓" : n}
+          {all ? <Icon name="check" size={14} /> : n}
         </span>
         <span className="chp-t">
           <span className="chp-title">{chapter.title}</span>
@@ -315,7 +307,7 @@ function TocItem({ chapter, n, files, reading, on, current, onPick, onFile }: { 
               <button type="button" className={`${f.path === current ? "cur" : ""}${isRead(reading.marks, f) ? " read" : ""}`} aria-current={f.path === current ? "location" : undefined} onClick={() => onFile(f.path)} title={f.path}>
                 <ChangeBadge change={f.change} />
                 <span className="chp-fname">{basename(f.path)}</span>
-                {isRead(reading.marks, f) && <span aria-label="read">✓</span>}
+                {isRead(reading.marks, f) && <Icon name="check" size={12} />}
               </button>
             </li>
           ))}

@@ -8,10 +8,10 @@ when it runs, across files, as a sequence, data-flow or architecture diagram. A 
 chapters in reading order. The code is always one click away in a Monaco editor.
 
 Structure comes from deterministic parsing: tree-sitter, oxc_resolver and SQLite, all in Rust.
-A model is used only for one-line summaries, module names and colors, through the user's own
+A model is used only to describe files, functions and folders in plain words, through the user's own
 GitHub Copilot sign-in, and never before the user turns AI on for a repo.
 
-![Call flow on openclaw's lifecycle.ts, computed by the real engine](app/ui/screenshots/openclaw-lifecycle-flow-light.png)
+![The map of openclaw: its top folders, what uses what, and where to start](app/ui/screenshots/openclaw-map-light.png)
 
 ## What it does
 
@@ -25,46 +25,49 @@ GitHub Copilot sign-in, and never before the user turns AI on for a repo.
 - **Map:** one folder as at most 16 boxes, with the parts that use others on top. The boxes go to
   the parts that matter most (size, how much the others lean on them, and how much of what runs
   from the entry points passes through them); the rest is a row of names you can draw or open.
-  Click a link to see the lines behind it; open a box to go one level down. A link that is not a
+  Click a box to go in, or its `i` for details without going in; click a link to see the lines
+  behind it. A link that is not a
   call, such as the commands a Tauri UI sends its backend, is drawn dotted and named. *Start
   here* lists entry points. Tests and other files are left out of the drawing and counted.
-- **Stories:** follow a function's calls across files as a **sequence**, **data-flow** or
+- **Flows:** follow a function's calls across files as a **sequence**, **data-flow** or
   **architecture** diagram. Fold, group, hide, reorder, rename and annotate its parts, save it,
   or copy it as Mermaid or SVG. A saved diagram keeps your choices, not the picture, so it follows
-  the code. A story opens on the calls that matter and folds the smaller ones into a counted row;
+  the code. A flow opens on the calls that matter and folds the smaller ones into a counted row;
   *All* shows every call. The calls are read from the source, not recorded from a run: solid
   when followed through an import or a declared type, dashed through an interface or a trait,
   dotted when the target is unknown.
-- **Paths:** how one function, file or folder reaches another, the most telling route first.
+- **Connect two places** (under Flows): how one function, file or folder reaches another, the most telling route first.
   When there is none, the page shows how far the search got and which calls it could not follow.
-- **Changes as chapters:** a comparison or pull request cut into parts that belong together, what
+- **Changes:** what a branch or pull request changes, in chapters: a comparison or pull request cut into parts that belong together, what
   others depend on first and tests beside what they test, each with a small call diagram, its
   diffs, and a count of what you have read.
-- **File page:** function cards (who calls it, signature, what it calls, summary, notes, code
-  on demand) beside the file's neighbourhood: what the file is for, who uses each thing in it,
-  how its functions call each other, and what it depends on. Its calls are the Story view's
-  calls, and each card leads into that function's story.
+- **File page:** the map around the file (who uses each thing in it, how its functions call each
+  other, what it uses) or its code, beside a list of its functions. A function opens in place with
+  what it does, who uses it, its signature, its calls and the way into its flow.
+- **A way back:** a trail shows where you are, and Back (button, ⌘[, ⌥←, mouse button) gives each
+  place back as you left it: level, selection, scroll and opened calls. A guide of five steps runs
+  on your own repo the first time; start it again under **?**.
 - **Five languages in full** (TypeScript, JavaScript, Python, Rust, HTML/CSS), an outline tier
   for Go, Java and C# driven only by tree-sitter query files, and a text tier for everything
   else. The tier is shown on every file.
 - **Cross-file graph**: imports resolved through tsconfig paths, workspace packages,
   Python package roots and Cargo workspaces; call edges marked exact or heuristic; precise
   indexers (rust-analyzer, scip-typescript, scip-python) upgrade edges when installed.
-- **Modules and colors**: the source tree is clustered into modules from directories and the
+- **Folder groups and colors**: the source tree is clustered into groups (modules) from directories and the
   import graph, colored, and renamable. Files and folders in the tree carry their module's
-  color. The module map is under the repo's name, *Languages and modules*; selecting a module
-  there cuts the file tree down to its files. The map puts each import cycle in one column and keeps panning to a bitmap move, so a
+  color. The groups are under the repo's name, *About this repo*; selecting one there cuts the file
+  tree down to its files. The map puts each import cycle in one column and keeps panning to a bitmap move, so a
   100k-file repo with tens of thousands of module links stays smooth.
-- **Compare and pull requests**: any two revisions, the working tree, or a GitHub pull request,
-  in the map's terms: the change by module, module links and packages that appear or go
+- **Any two sides** in Changes: any two revisions, the working tree, or a GitHub pull request,
+  in the map's terms (*Impact*): the change by folder group, links between them and packages that appear or go
   (packages new to the repo are marked), deleted or re-signatured functions that unchanged
   files still call, every changed symbol, and a side-by-side diff. With AI on, one request
   writes a review: what the change does, the risks and checks to look at (each one opens the
   diff at its symbol), and a sentence for each changed module.
-- **Architecture**: with AI on, one run names every module and writes the repo's
-  architecture: what the system does, its layers from entry points to foundations, and the
-  major flows of requests and data between modules, shown as colored module chains above the
-  module map. It reads only the module graph and whatever summaries are cached, so it costs
+- **Overview**: with AI on, one run names every folder group and writes the repo's
+  overview: what the system does, its layers from entry points to foundations, and the
+  major flows of requests and data between modules, shown on *About this repo*, beside
+  the first map and under Flows. It reads only the module graph and whatever summaries are cached, so it costs
   cents for a mid-size repo (about $0.70 for openclaw's 637 modules).
 - **Gets faster with use**: everything derived is cached by content hash, so a branch switch
   back and forth costs nothing and AI summaries are never paid for twice.
@@ -172,14 +175,13 @@ cargo test --workspace                       # unit, golden and acceptance tests
 (cd app/ui && node scripts/index-perf.mjs /path/to/big/repo --cpu 4)  # responsiveness while indexing
 ```
 
-## AI summaries
+## AI descriptions
 
 Off by default, per repo. Turning it on starts the sidecar; nothing leaves the machine before
 that. Once it is on, a file is summarized when it opens if its estimate is under $0.05 (about
-a tenth of a cent is typical; this can be switched off in the AI panel), with progress at the
-top of the file. A module or the whole repo is summarized from the AI panel, which shows the
-estimate first, as does the architecture overview on the repo page and the review of a
-change in Compare (one request with the change's facts and as much of the diff as fits 40k
+a tenth of a cent is typical; this can be switched off in the AI panel), with progress beside
+the file. A folder group, the whole repo or the repo's overview is written from the AI panel, which
+shows the estimate first, as does the review of a change in Changes (one request with the change's facts and as much of the diff as fits 40k
 tokens, cached per version of the change). Requests go out six at a
 time. Every run has a budget it cannot exceed. Model text is written in ASD-STE100
 Simplified Technical English: short sentences, the active voice, one meaning for each word. Sign in
@@ -190,8 +192,13 @@ token) next to its data, so it shows the sign-in without starting the sidecar. `
 app.
 `ISOLINE_SIDECAR_MOCK=1` runs the full pipeline against the sidecar's deterministic mock.
 
-**Settings** (⌘, or Ctrl+,) sets the model of each task: summaries, module names,
-architecture and change review. Under Advanced, it shows each task's system prompt and lets
+**AI** in the bar always says what is going on: off, writing 3 of 40, failed, or how many files are
+described. Its panel gives the reason of a failure, what is covered and where the text shows.
+Stored text appears on the map, in flows, on file pages and in chapters, marked **AI**; showing it never
+calls a model. `iso-cli serve --ai mock` (or `--ai fail`) runs all of this without one.
+
+**Settings** (⌘, or Ctrl+,) sets the appearance and the model of each task: file descriptions, folder groups,
+the overview and change review. Under Advanced, it shows each task's system prompt and lets
 you change it. A changed prompt keeps its own cached answers; resetting it brings the earlier
 ones back. The settings apply to every repo (`<data>/ai_settings.json`). Under Costs, "Show the cost and
 ask before each AI run" can be turned off: runs then start at once (each still has a budget
@@ -205,7 +212,7 @@ the app's state as JSON to copy into a bug report.
 
 ## Terminal
 
-**Terminal** in the header, or Ctrl+` (also on macOS), opens shells in tabs, docked at the bottom
+**Terminal** in the ⋯ menu, or Ctrl+` (also on macOS), opens shells in tabs, docked at the bottom
 or on the right side (drag the edge to resize). A new tab starts your shell in the open repo's
 folder: `$SHELL` as a login shell on macOS and Linux; PowerShell 7, else Windows PowerShell, on
 Windows (ConPTY). Tabs keep running while the panel is hidden.

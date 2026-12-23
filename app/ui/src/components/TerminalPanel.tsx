@@ -3,6 +3,7 @@
 // (Ghostty's VT parser as WebAssembly) draws it. Tabs stay alive while the panel is hidden.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FitAddon, ITheme, Terminal } from "ghostty-web";
+import { Icon } from "./Icon";
 import { NativeTermView, type TermHandle, type TermViewProps } from "./NativeTermView";
 import { api } from "../ipc/api";
 import { shortcutText, terminalAction, type TermAction } from "../lib/terminalKeys";
@@ -210,7 +211,7 @@ export function TerminalPanel({ open, cwd, dock, size, focusSignal, onHide, onDo
                   closeTab(t.key);
                 }}
               >
-                ×
+                <Icon name="close" size={14} />
               </button>
             </div>
           ))}
@@ -226,7 +227,7 @@ export function TerminalPanel({ open, cwd, dock, size, focusSignal, onHide, onDo
           {dock === "bottom" ? "To the side" : "To the bottom"}
         </button>
         <button type="button" className="iso-btn quiet" aria-label="Hide the terminal" title={`Hide (${keys.toggle})`} onClick={onHide}>
-          ×
+          <Icon name="close" size={14} />
         </button>
       </div>
       <div className="term-body">

@@ -1,26 +1,37 @@
 // How one place reaches another: the call paths between them, the most telling first, as a chain
 // with the line of the call at every step. When there is none: where the trail stops.
 import "./story.css";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, cachedSource } from "../ipc/api";
 import type { CallPath } from "../ipc/bindings/CallPath";
 import type { PathSearch } from "../ipc/bindings/PathSearch";
 import type { PathStep } from "../ipc/bindings/PathStep";
 import type { StoryTarget } from "../ipc/bindings/StoryTarget";
 import type { Trail } from "../ipc/bindings/Trail";
-import { FilePath } from "../components/ui";
+import { AiMark, FilePath, RichText } from "../components/ui";
+import { Icon } from "../components/Icon";
+import { useAiTexts, type AiSays } from "../lib/aiTexts";
+import { scrollBack, useKeep, type Slot } from "../lib/kept";
 import { fmtInt, plural } from "../lib/format";
 import { highlightLines } from "../lib/hl";
-import { foldedMiddle, parsePlace, pathWords, placeLabel, placesFor, type Place } from "../lib/storyPaths";
+import { foldedMiddle, pathWords, placeLabel } from "../lib/storyPaths";
 import { firstSentence, targetId } from "../lib/storyTree";
+import { PlaceInput } from "./PlaceInput";
+import { startPairs, type Pair } from "./pairs";
 
 export interface PathPageProps {
   from: string;
   to: string;
+  slot: Slot;
   onChange(from: string, to: string): void;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
-  onOpenStory(path: string, unit: string): void;
-  onClose(): void;
+  onOpenFlow(path: string, unit: string): void;
+}
+
+interface Kept {
+  found: PathSearch | null;
+  pick: number;
+  scroll: number;
 }
 
 const LIMIT = 6;
@@ -30,12 +41,23 @@ const SHARED = 15;
 const CALLERS_MAX = 100;
 const TRAIL_MAX = 2000;
 
-export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose }: PathPageProps) {
+export function PathPage({ from, to, slot, onChange, onOpenFile, onOpenFlow }: PathPageProps) {
   const [found, setFound] = useState<PathSearch | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pick, setPick] = useState(0);
   const [again, setAgain] = useState(0);
+  const [pairs, setPairs] = useState<Pair[]>([]);
+  const body = useRef<HTMLDivElement>(null);
+  useKeep(slot, (): Kept => ({ found, pick, scroll: body.current?.scrollTop ?? 0 }));
   useEffect(() => {
+    const k = slot.kept as Kept | null;
+    if (k?.found) {
+      setFound(k.found);
+      setPick(k.pick);
+      setError(null);
+      requestAnimationFrame(() => scrollBack(body.current, k.scroll));
+      return;
+    }
     setFound(null);
     setError(null);
     setPick(0);
@@ -48,35 +70,53 @@ export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose 
     return () => {
       gone = true;
     };
-  }, [from, to, again]);
+  }, [from, to, again, slot.id]);
+  // Real pairs from this repo, to show what an answer looks like. Only while there is no question.
+  const empty = !from && !to;
+  useEffect(() => {
+    if (!empty) return;
+    let gone = false;
+    void startPairs().then((x) => !gone && setPairs(x));
+    return () => {
+      gone = true;
+    };
+  }, [empty]);
   const path = found?.paths[pick] ?? null;
   return (
     <section className="story" aria-label="Call paths">
       <header className="st-head">
-        <div className="st-title">
-          <h1 className="display-heading">How one place reaches another</h1>
-          <span className="st-spring" />
-          <button type="button" className="iso-btn quiet" onClick={onClose}>
-            Close
-          </button>
-        </div>
+        <h2 className="page-h">How does one place reach another?</h2>
         <div className="pp-ask">
           <PlaceInput label="From" value={from} onPick={(id) => onChange(id, to)} />
-          <button type="button" className="iso-btn quiet pp-swap" disabled={!from && !to} onClick={() => onChange(to, from)} title="Search the other way around">
-            Swap
+          <button type="button" className="icon-btn pp-swap" disabled={!from && !to} onClick={() => onChange(to, from)} aria-label="Swap the two places" title="Search the other way around">
+            <Icon name="swap" />
           </button>
           <PlaceInput label="To" value={to} onPick={(id) => onChange(from, id)} />
         </div>
       </header>
-      <div className="pp-body">
+      <div className="pp-body" ref={body}>
         {!from || !to ? (
           <div className="st-empty">
-            <h2 className="display-heading">Pick two places</h2>
-            <p>Each can be a function, a file or a folder. You get the calls that lead from the first to the second, the most telling paths first.</p>
+            <h2 className="page-h">Pick two places</h2>
+            <p>Each can be a function, a file or a folder. You get the chain of calls that leads from the first to the second.</p>
+            {pairs.length > 0 && (
+              <>
+                <h3>Try one from this repo</h3>
+                <ul className="pairs">
+                  {pairs.map((p) => (
+                    <li key={p.from + p.to}>
+                      <button type="button" className="iso-btn" onClick={() => onChange(p.from, p.to)}>
+                        <code>{placeLabel(p.from)}</code> <Icon name="forward" size={13} /> <code>{placeLabel(p.to)}</code>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
           </div>
         ) : error ? (
           <div className="st-empty">
-            <h2 className="display-heading">The search did not work</h2>
+            <h2 className="page-h">The search did not work</h2>
             <p>{error}</p>
             <button type="button" className="iso-btn" onClick={() => setAgain((n) => n + 1)}>
               Try again
@@ -88,12 +128,12 @@ export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose 
           </div>
         ) : !path ? (
           <div className="pp-none">
-            <h2 className="display-heading">No call path found</h2>
+            <h2 className="page-h">No call path found</h2>
             <p>
               No known call leads from <code>{placeLabel(from)}</code> to <code>{placeLabel(to)}</code>. {plural(found.visited, "function")} searched{found.truncated ? "; the search stopped at its limit, so there can still be one" : ""}.
             </p>
             <p>There can still be a way the index does not see: a callback, an event, a value passed around, or a call to a method whose type is not known.</p>
-            {found.trail && <TrailView trail={found.trail} from={from} to={to} onChange={onChange} onOpenFile={onOpenFile} onOpenStory={onOpenStory} />}
+            {found.trail && <TrailView trail={found.trail} from={from} to={to} onChange={onChange} onOpenFile={onOpenFile} onOpenFlow={onOpenFlow} />}
             <button type="button" className="iso-btn" onClick={() => onChange(to, from)}>
               Search the other way around
             </button>
@@ -101,7 +141,7 @@ export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose 
         ) : (
           <div className="pp-found">
             <nav className="pp-list" aria-label="Paths found">
-              <div className="eyebrow">
+              <div className="list-h">
                 {plural(found.paths.length, "path")}, the most telling first
               </div>
               {found.paths.map((p, i) => (
@@ -120,7 +160,7 @@ export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose 
                 {found.paths.length >= LIMIT ? `; ${LIMIT} are shown` : ""}.
               </p>
             </nav>
-            <Chain key={pick} path={path} onOpenFile={onOpenFile} onOpenStory={onOpenStory} />
+            <Chain key={pick} path={path} onOpenFile={onOpenFile} onOpenFlow={onOpenFlow} />
           </div>
         )}
       </div>
@@ -128,9 +168,10 @@ export function PathPage({ from, to, onChange, onOpenFile, onOpenStory, onClose 
   );
 }
 
-function Chain({ path, onOpenFile, onOpenStory }: { path: CallPath } & Pick<PathPageProps, "onOpenFile" | "onOpenStory">) {
+function Chain({ path, onOpenFile, onOpenFlow }: { path: CallPath } & Pick<PathPageProps, "onOpenFile" | "onOpenFlow">) {
   const [all, setAll] = useState(false);
   const fold = all ? null : foldedMiddle(path.steps.length);
+  const texts = useAiTexts(path.steps.map((s) => s.target.path));
   return (
     <ol className="pp-chain">
       {path.steps.map((s, i) => {
@@ -151,20 +192,31 @@ function Chain({ path, onOpenFile, onOpenStory }: { path: CallPath } & Pick<Path
                 <button type="button" className="filelink" onClick={() => onOpenFile(s.target.path, { line: s.target.start, symbol: s.target.name })}>
                   <b>{s.target.name}</b>
                 </button>
-                <button type="button" className="iso-btn-drill" onClick={() => onOpenStory(s.target.path, s.target.name)}>
-                  Its story ›
+                <button type="button" className="iso-btn-drill" onClick={() => onOpenFlow(s.target.path, s.target.name)}>
+                  See its flow
                 </button>
               </div>
               <div className="caption">
                 <FilePath path={`${s.target.path}:${s.target.start}`} />
                 {s.callers >= SHARED && <span title="Many functions call this one, so a path through it says less about these two places."> · called from {s.callers >= CALLERS_MAX ? `${CALLERS_MAX} or more` : s.callers} functions</span>}
               </div>
-              {s.target.doc && <p>{firstSentence(s.target.doc)}</p>}
+              {s.target.doc ? <p>{firstSentence(s.target.doc)}</p> : <Says says={texts.fn(s.target.path, s.target.name)} />}
             </div>
           </li>
         );
       })}
     </ol>
+  );
+}
+
+/** A model's sentence about a function its authors did not describe. */
+export function Says({ says }: { says: AiSays | null }) {
+  if (!says) return null;
+  return (
+    <p>
+      <AiMark model={says.model} />
+      <RichText text={firstSentence(says.text) ?? says.text} />
+    </p>
   );
 }
 
@@ -212,7 +264,7 @@ function Where({ t, onOpenFile }: { t: StoryTarget; onOpenFile: PathPageProps["o
 }
 
 /** Where a search without a result stopped: how far each end got, and the calls to look at. */
-function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenStory }: { trail: Trail } & Pick<PathPageProps, "from" | "to" | "onChange" | "onOpenFile" | "onOpenStory">) {
+function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenFlow }: { trail: Trail } & Pick<PathPageProps, "from" | "to" | "onChange" | "onOpenFile" | "onOpenFlow">) {
   const target = placeLabel(to);
   const more = (n: number) => (n >= TRAIL_MAX ? `more than ${fmtInt(TRAIL_MAX)} functions` : plural(n, "function"));
   // The target is its own only root when nothing calls it.
@@ -224,7 +276,7 @@ function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenStory }: { 
   );
   return (
     <div className="pp-trail">
-      <h3 className="eyebrow">How far the search got</h3>
+      <h3>How far the search got</h3>
       <ul>
         <li>
           From <code>{placeLabel(from)}</code>: calls lead to {more(t.forward)}{t.forward >= TRAIL_MAX ? `. The trail was followed ${plural(t.forwardCalls, "call")} deep before it got that wide.` : `, at most ${plural(t.forwardCalls, "call")} away.`}
@@ -255,7 +307,7 @@ function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenStory }: { 
       </ul>
       {t.stops.length > 0 && (
         <>
-          <h3 className="eyebrow">Where the trail can go on unseen</h3>
+          <h3>Where the trail can go on unseen</h3>
           <p className="caption">Functions the search reached that make calls it could not follow. One that names a function on the target's side comes first; then those that wait for such a call, nearest first.</p>
           <ol className="pp-stops">
             {t.stops.map((s) => (
@@ -268,11 +320,11 @@ function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenStory }: { 
                   <span className="row-btns">
                     {s.calls > 0 && (
                       <button type="button" className="iso-btn-drill" onClick={() => onChange(from, targetId(s.target))} title="Search for the path from the start to this function">
-                        Path to here ›
+                        Path to here
                       </button>
                     )}
-                    <button type="button" className="iso-btn-drill" onClick={() => onOpenStory(s.target.path, s.target.name)}>
-                      Its story ›
+                    <button type="button" className="iso-btn-drill" onClick={() => onOpenFlow(s.target.path, s.target.name)}>
+                      See its flow
                     </button>
                   </span>
                 </div>
@@ -297,104 +349,6 @@ function TrailView({ trail: t, from, to, onChange, onOpenFile, onOpenStory }: { 
           </ol>
         </>
       )}
-    </div>
-  );
-}
-
-/** Picks a function, file or folder by search. What is typed can also be a path as it is. */
-function PlaceInput({ label, value, onPick }: { label: string; value: string; onPick(id: string): void }) {
-  const [text, setText] = useState<string | null>(null);
-  const [places, setPlaces] = useState<Place[]>([]);
-  /** What `places` answers. While it is not what is typed, the search is still under way. */
-  const [answered, setAnswered] = useState<string | null>(null);
-  const [active, setActive] = useState(0);
-  /** Enter was pressed before the search answered: its first place is taken when it does. */
-  const wanted = useRef(false);
-  const seq = useRef(0);
-  const id = useId();
-  const typing = text !== null && text.trim() !== "";
-  useEffect(() => {
-    const q = text?.trim() ?? "";
-    const mine = ++seq.current;
-    wanted.current = false;
-    if (!q) {
-      setPlaces([]);
-      setAnswered(null);
-      return;
-    }
-    const t = setTimeout(() => {
-      api.search(parsePlace(q).name ?? q, 30).then(
-        (h) => {
-          if (seq.current !== mine) return;
-          const found = placesFor(h, q);
-          if (wanted.current) return pickRef.current(found[0]?.id ?? q);
-          setPlaces(found);
-          setAnswered(q);
-          setActive(0);
-        },
-        () => seq.current === mine && (wanted.current ? pickRef.current(q) : (setPlaces([]), setAnswered(q))),
-      );
-    }, 90);
-    return () => clearTimeout(t);
-  }, [text]);
-  const pick = useCallback(
-    (x: string) => {
-      setText(null);
-      onPick(x);
-    },
-    [onPick],
-  );
-  const pickRef = useRef(pick);
-  pickRef.current = pick;
-  /** Takes the place under the cursor, or waits for the search that is under way. */
-  const enter = (input: HTMLInputElement) => {
-    const q = text!.trim();
-    if (answered === q) pick(places[active]?.id ?? q);
-    else wanted.current = true;
-    input.blur();
-  };
-  const { path, name } = parsePlace(value);
-  return (
-    <div className="pp-input">
-      <label className="caption" htmlFor={id}>
-        {label}
-      </label>
-      <div className="searchbox">
-        <input
-          id={id}
-          className="iso-search top-search"
-          role="combobox"
-          aria-expanded={typing}
-          aria-controls={`${id}-list`}
-          aria-activedescendant={typing && places[active] ? `${id}-${active}` : undefined}
-          placeholder="A function, file or folder"
-          value={text ?? placeLabel(value)}
-          onFocus={(e) => e.currentTarget.select()}
-          onChange={(e) => setText(e.target.value)}
-          onBlur={() => setTimeout(() => !wanted.current && setText(null), 150)}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowDown") (e.preventDefault(), setActive((a) => Math.min(places.length - 1, a + 1)));
-            else if (e.key === "ArrowUp") (e.preventDefault(), setActive((a) => Math.max(0, a - 1)));
-            else if (e.key === "Enter" && typing) (e.preventDefault(), enter(e.currentTarget));
-            else if (e.key === "Escape") (e.stopPropagation(), setText(null), e.currentTarget.blur());
-          }}
-        />
-        {typing && (
-          <ul className="search-pop" id={`${id}-list`} role="listbox" aria-label={`${label}: matches`}>
-            {!places.length && <li className="muted empty">{answered === text!.trim() ? `No function, file or folder matches “${text!.trim()}”.` : "Searching…"}</li>}
-            {places.map((p, i) => (
-              <li key={p.id} id={`${id}-${i}`} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => e.preventDefault()} onMouseEnter={() => setActive(i)} onClick={() => pick(p.id)}>
-                <span className="hk">{p.kind === "symbol" ? "function" : p.kind}</span>
-                <code className="hn">{p.name}</code>
-                <span className="hp">{p.path}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-      <span className="caption pp-where" title={value}>
-        {value ? (name ? path : path.includes(".") ? "file" : "folder") : "\u00a0"}
-      </span>
     </div>
   );
 }

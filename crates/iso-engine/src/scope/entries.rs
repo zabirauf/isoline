@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 use iso_core::ipc::{EntryKind, EntryPoint};
-use iso_core::{Language, SymbolId};
+use iso_core::{FlowItem, Language, SymbolId};
 use rayon::prelude::*;
 
 use super::classify::{Class, is_tooling};
@@ -460,7 +460,10 @@ impl Engine {
                 }
             }
         }
-        if !self.has_unit(d, file, &unit) {
+        // A component that only renders others has no calls to draw. Those it renders are not
+        // followed, so opening it would show nothing.
+        let component = matches!(d.langs[file], Language::Tsx | Language::Jsx);
+        if !self.unit_is(d, file, &unit, |u| !component || makes_calls(&u.tree)) {
             return Ok(None);
         }
         let doc = doc.as_deref().and_then(sentence).or_else(|| {
@@ -487,13 +490,23 @@ impl Engine {
     /// The function has a flow unit. Read without storing: a write would make every cache that
     /// follows the index's generation load again.
     fn has_unit(&self, d: &Data, file: usize, unit: &str) -> bool {
+        self.unit_is(d, file, unit, |_| true)
+    }
+
+    fn unit_is(
+        &self,
+        d: &Data,
+        file: usize,
+        unit: &str,
+        ok: impl Fn(&iso_core::FlowUnit) -> bool,
+    ) -> bool {
         let path = &*d.paths[file];
         let Ok(text) = std::fs::read_to_string(self.root.join(path)) else {
             return false;
         };
         let lang = d.langs[file];
         std::panic::catch_unwind(|| iso_parse::flow_units(std::path::Path::new(path), lang, &text))
-            .is_ok_and(|units| units.iter().any(|u| u.id == unit))
+            .is_ok_and(|units| units.iter().any(|u| u.id == unit && ok(u)))
     }
 }
 
@@ -633,6 +646,15 @@ fn is_front(path: &str) -> bool {
         name.split('.').next(),
         Some("index" | "lib" | "mod" | "__init__")
     )
+}
+
+/// Whether there is a call anywhere in it: returns alone draw nothing.
+fn makes_calls(items: &[FlowItem]) -> bool {
+    items.iter().any(|i| match i {
+        FlowItem::Call { .. } => true,
+        FlowItem::Block { children, .. } => makes_calls(children),
+        FlowItem::Exit { .. } => false,
+    })
 }
 
 /// The name says that it starts the thing that the folder is named after.

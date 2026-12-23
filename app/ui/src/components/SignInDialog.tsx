@@ -1,6 +1,7 @@
 // GitHub sign-in for AI summaries, as a modal dialog: the device code is the one thing the
 // reader has to carry from here to GitHub, so it gets the whole surface. Three steps: what
 // signing in does, the code while GitHub waits for approval, and the result.
+import { Icon } from "./Icon";
 import { useEffect, useRef, useState } from "react";
 import type { AiStatus } from "../ipc/bindings/AiStatus";
 import { api, openExternal } from "../ipc/api";
@@ -80,7 +81,7 @@ export function SignInDialog({ open, status, setStatus, onClose }: { open: boole
           {step === "intro" && (
             <>
               <h2 id="signin-title">Sign in for AI summaries</h2>
-              <p>Isoline writes one-line summaries, module names and colors with your own GitHub Copilot plan.</p>
+              <p>Isoline writes descriptions of files and functions, folder group names and overviews with your own GitHub Copilot plan.</p>
               <ul className="signin-facts">
                 <li>Nothing from a repo is sent until you turn AI on for that repo.</li>
                 <li>Each run shows its cost first and stops at a budget.</li>
@@ -133,7 +134,7 @@ export function SignInDialog({ open, status, setStatus, onClose }: { open: boole
           {step === "done" && (
             <>
               <div className="signin-ok" aria-hidden="true">
-                ✓
+                <Icon name="check" />
               </div>
               <h2 id="signin-title">Signed in as {s.user}</h2>
               <p>{s.models.length ? `${plural(s.models.length, "model")} available through your Copilot plan.` : "Copilot is ready."}</p>

@@ -333,7 +333,7 @@ export function createMockBackend(): Backend {
             emit("summary_ready", { path });
           }
           if (scope === "architecture" || scope === "repo") architecture = mockArchitecture(moduleMap);
-          emit("ai_job_done", { jobId, stored: total, failed: 0, costUsd: total * 0.00015, error: null });
+          emit("ai_job_done", { jobId, stored: total, failed: 0, costUsd: total * 0.00015, error: null, reason: null });
         }
       };
       setTimeout(tick, 300);
@@ -353,6 +353,21 @@ export function createMockBackend(): Backend {
     termResize: async () => {},
     termClose: async (id) => mockTerm.close(id),
     aiEnable: (enabled) => delay(() => (ai = { ...ai, enabledForRepo: enabled })),
+    aiTexts: (paths) =>
+      delay(() =>
+        paths.flatMap((path) => {
+          const v = files[path]?.view;
+          const functions = (v?.functions ?? []).flatMap((c) => (c.summary?.ai ? [{ name: c.qualifiedName, text: c.summary.desc, model: c.summary.model }] : []));
+          return v && (v.overview || functions.length) ? [{ path, overview: v.overview, functions }] : [];
+        }),
+      ),
+    aiCoverage: () =>
+      delay(() => {
+        const views = Object.values(files).map((f) => f.view);
+        const fns = views.flatMap((v) => v.functions);
+        const code = repo.files - repo.tiers.text;
+        return { files: code, filesCovered: views.filter((v) => v.overview || v.functions.some((c) => c.summary?.ai)).length, functions: code * 6, functionsCovered: fns.filter((c) => c.summary?.ai).length, modules: moduleMap.modules.length, modulesCovered: moduleMap.modules.filter((m) => m.source === "ai").length, architecture: architecture !== null };
+      }),
     getJobs: () => delay(() => clone(jobs)),
     renameModule: (id, name, color) =>
       delay(() => {

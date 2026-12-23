@@ -7,6 +7,10 @@ import type { FileDiffText } from "../ipc/bindings/FileDiffText";
 import { api } from "../ipc/api";
 import { guessHeight, waitsForClick } from "../lib/chapters";
 import { basename, dirname, fmtInt, plural } from "../lib/format";
+import type { AiSays } from "../lib/aiTexts";
+import { firstSentence } from "../lib/storyTree";
+import { Icon } from "../components/Icon";
+import { AiMark, RichText } from "../components/ui";
 import type { DiffHost } from "../editor/DiffHost";
 import { ChangeBadge } from "./FileList";
 import { loadHost, type RevealRequest } from "./DiffPane";
@@ -33,11 +37,13 @@ interface Props {
   current: boolean;
   reveal: RevealRequest | null;
   canOpen: boolean;
+  /** What a model wrote about the file, if it did. */
+  says: AiSays | null;
   onRead(path: string, read: boolean): void;
   onOpenFile(path: string, line?: number | null): void;
 }
 
-export const ChapterFile = memo(function ChapterFile({ file, base, head, root, memory, changesOnly, read, marks, current, reveal, canOpen, onRead, onOpenFile }: Props) {
+export const ChapterFile = memo(function ChapterFile({ file, base, head, root, memory, changesOnly, read, marks, current, reveal, canOpen, says, onRead, onOpenFile }: Props) {
   const el = useRef<HTMLElement>(null);
   const [near, setNear] = useState(false);
   // A file marked as read folds away; the reader can always unfold it.
@@ -73,8 +79,8 @@ export const ChapterFile = memo(function ChapterFile({ file, base, head, root, m
     <section className={`chf${current ? " cur" : ""}${read ? " read" : ""}`} ref={el} data-path={file.path} aria-label={file.path}>
       <header className="chf-h">
         <button type="button" className="chf-fold" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the diff of ${basename(file.path)}`} onClick={() => setOpen(!open)}>
-          <span className="chf-chev" aria-hidden="true">
-            ›
+          <span className="chf-chev">
+            <Icon name="forward" size={12} />
           </span>
           <ChangeBadge change={file.change} />
           <span className="diff-path" title={file.path}>
@@ -109,6 +115,12 @@ export const ChapterFile = memo(function ChapterFile({ file, base, head, root, m
         <div className="caption chf-from">
           Moved from <code>{file.oldPath}</code>
         </div>
+      )}
+      {open && says && (
+        <p className="chf-says">
+          <AiMark model={says.model} />
+          <RichText text={firstSentence(says.text) ?? says.text} />
+        </p>
       )}
       {open &&
         (file.binary ? (

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 iso-core.workspace = true
 iso-engine.workspace = true
+iso-ai.workspace = true
 iso-parse.workspace = true
 clap.workspace = true
 serde.workspace = true

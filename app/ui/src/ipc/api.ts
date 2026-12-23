@@ -31,6 +31,9 @@ import type { PullRequests } from "./bindings/PullRequests";
 import type { AiConfig } from "./bindings/AiConfig";
 import type { AiConfigUpdate } from "./bindings/AiConfigUpdate";
 import type { AiRequestRow } from "./bindings/AiRequestRow";
+import type { AiCoverage } from "./bindings/AiCoverage";
+import type { AiFileTexts } from "./bindings/AiFileTexts";
+import type { AiJobDone } from "./bindings/AiJobDone";
 import type { AiRequestDetail } from "./bindings/AiRequestDetail";
 import type { ScopeView } from "./bindings/ScopeView";
 import type { LinkEvidence } from "./bindings/LinkEvidence";
@@ -40,14 +43,6 @@ import type { PathSearch } from "./bindings/PathSearch";
 import type { ChangeStory } from "./bindings/ChangeStory";
 import type { Diagram } from "./bindings/Diagram";
 import { traceCall } from "../lib/devlog";
-
-export interface AiJobDone {
-  jobId: number;
-  stored: number;
-  failed: number;
-  costUsd: number;
-  error: string | null;
-}
 
 /** Payloads of the events the backend emits. */
 export interface BackendEvents {
@@ -177,6 +172,10 @@ export interface Backend {
   aiEstimate(scope: AiScope, path?: string): Promise<AiEstimate>;
   aiRun(scope: AiScope, path: string | undefined, budgetUsd: number): Promise<AiRunHandle>;
   aiEnable(enabled: boolean): Promise<AiStatus>;
+  /** What a model has written about these files. Reads what is stored; calls no model. */
+  aiTexts(paths: string[]): Promise<AiFileTexts[]>;
+  /** How much of the repo has stored text. Calls no model. */
+  aiCoverage(): Promise<AiCoverage>;
   getJobs(): Promise<JobsState>;
   renameModule(id: string, name?: string, color?: string): Promise<ModuleInfo>;
   recentRepos(): Promise<string[]>;
@@ -254,6 +253,8 @@ async function createTauriBackend(): Promise<Backend> {
     aiEstimate: (scope, path) => call("ai_estimate", { scope, path: path ?? null }),
     aiRun: (scope, path, budgetUsd) => call("ai_run", { scope, path: path ?? null, budgetUsd }),
     aiEnable: (enabled) => call("ai_enable", { enabled }),
+    aiTexts: (paths) => call("ai_texts", { paths }),
+    aiCoverage: () => call("ai_coverage"),
     getJobs: () => call("get_jobs"),
     renameModule: (id, name, color) => call("rename_module", { id, name: name ?? null, color: color ?? null }),
     recentRepos: () => call("recent_repos"),
@@ -346,6 +347,8 @@ function createHttpBackend(): Backend {
     aiEstimate: (scope, path) => call("ai_estimate", { scope, path: path ?? null }),
     aiRun: (scope, path, budgetUsd) => call("ai_run", { scope, path: path ?? null, budgetUsd }),
     aiEnable: (enabled) => call("ai_enable", { enabled }),
+    aiTexts: (paths) => call("ai_texts", { paths }),
+    aiCoverage: () => call("ai_coverage"),
     getJobs: () => call("get_jobs"),
     renameModule: (id, name, color) => call("rename_module", { id, name: name ?? null, color: color ?? null }),
     recentRepos: () => call("recent_repos"),
@@ -463,6 +466,8 @@ export const api = {
   aiEstimate: async (scope: AiScope, path?: string) => (await backend()).aiEstimate(scope, path),
   aiRun: async (scope: AiScope, path: string | undefined, budgetUsd: number) => (await backend()).aiRun(scope, path, budgetUsd),
   aiEnable: async (enabled: boolean) => (await backend()).aiEnable(enabled),
+  aiTexts: async (paths: string[]) => (await backend()).aiTexts(paths),
+  aiCoverage: async () => (await backend()).aiCoverage(),
   getJobs: async () => (await backend()).getJobs(),
   renameModule: async (id: string, name?: string, color?: string) => (await backend()).renameModule(id, name, color),
   recentRepos: async () => (await backend()).recentRepos(),

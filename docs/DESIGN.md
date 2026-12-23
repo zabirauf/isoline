@@ -56,9 +56,22 @@ study tests any visualization near 60k files.
 7. **Code is one click away**, beside the diagram.
 8. **Work happens once, at index time or on first use,** then comes from the cache.
 
+9. **Every place can be left and found again.** A trail says where you are, and Back gives a place
+   back as you left it. Without this, going deeper costs more than it gives.
+10. **Plain words on the outside.** The app says *Flows*, *Changes*, *Connect two places* and *folder
+    group*; the code and the IPC keep *story*, *compare*, *path* and *module*.
+
+## How a reader gets around
+
+There are three questions in the bar, and each is a place: **Map** (what is in here), **Flows** (what
+happens when it runs) and **Changes** (what is different). A trail under the bar shows the steps from
+the repo down to where the reader is, for a function and a flow too, so a flow is not a dead end: its
+file and folders are one click up. What each page shows first and what a click adds is in
+`docs/ux/progressive-disclosure.md`.
+
 ## The views
 
-**Map** (`get_scope`): the repo page. One folder as rows of boxes, users first. A folder with
+**Map** (`get_scope`): the first page. One folder as rows of boxes, users first. A folder with
 more parts than fit gives its boxes to the parts that matter most: size, how much the other
 parts lean on it or it on them, and how much of what runs from the entry points passes through
 it. A file where a program starts always gets a box. The rest is a row of names under the map,
@@ -69,7 +82,7 @@ selected. A link that is not a call or an import, such as the commands a UI send
 backend, is drawn dotted and named. Beside the map, *Start here*: entry points, each opening
 its story; where a folder has none, the functions most used from outside it.
 
-**Story** (`get_story`): what happens when a function runs, followed across files. One model, three
+**Flow** (`get_story`; the code calls it a story): what happens when a function runs, followed across files. One model, three
 drawings: **sequence** (who calls whom, in order), **data flow** (what is passed and returned, and
 which stores and services it reaches) and **architecture** (the folders it crosses). The reader
 folds, groups, hides, renames and annotates, saves the result, and copies it as Mermaid or SVG.
@@ -84,23 +97,28 @@ counted row that opens on a click, and *All* shows everything. Solid means the c
 followed through an import or a declared type. Dashed means it goes through an interface or a
 trait. Dotted means the target is unknown.
 
-**Path** (`find_paths`): how A reaches B, most telling first, only the functions on the way.
+**Connect two places** (`find_paths`): how A reaches B, most telling first, only the functions on the way.
 Shortest first was wrong between folders: the shortest way is always a shared helper. Small
 helpers with many callers are passed through last, each path gets its own end, and a path out
 of a folder starts where the folder is entered. When there is no path the page says how far
 the search got from each side and lists the reached functions whose calls it could not follow,
 with their lines, so the reader knows where to look.
 
-**File**: function cards beside the file's neighbourhood. A card says who calls the function
-first, then its signature, then what it calls, and leads into the function's story, which is
-the one call drawing a function has. The neighbourhood says what the file is for (its own
-comment, never a model), who uses each thing in it (by folder, code before tests, each use
-opening its line), how its functions call each other, and what it depends on. Everything the
-page says about calls comes from the story engine, so the two cannot disagree.
+**File**: the map around the file on the left (who uses each thing in it, by folder, code before
+tests, each use opening its line; how its functions call each other; what it uses), or its code; on
+the right what the file is for (its own comment first, then a model's words, marked) and its
+functions, one line each. A function opens in place: what it does, the way into its flow, who uses
+it, its signature, what it calls. Everything the page says about calls comes from the story engine,
+so the two cannot disagree.
 
-**Change** (`change_story`): a comparison or pull request as chapters. Files that belong together
+**Changes** (`change_story`): a comparison or pull request as chapters. Files that belong together
 are together; what others depend on comes first; tests sit with what they test. Each chapter has a
 small diagram, then its diffs, and a count of what has been read. The file list stays.
+
+**What a model wrote** (`ai_texts`, `ai_coverage`) shows in all of these where the authors wrote
+nothing or less, always marked, and always from the cache: a page looks up the files it draws and
+never starts a request. One status in the bar says whether AI is off, writing, failed and why, or how
+much of the repo is covered.
 
 ## Budgets
 

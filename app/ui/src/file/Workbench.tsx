@@ -1,75 +1,71 @@
-// The file page for full-tier files. Left: the reading list, one card per function, saying who
-// calls each one before anything else. Right: the file's neighbourhood (what it is for, who
-// uses it, how its functions call each other, what it depends on), or the whole file's code.
-// Everything said about calls comes from the functions' stories, and "What happens when this
-// runs" on a card opens that story: one call drawing per function.
-import { AiLine } from "../components/AiLine";
+// The file page for languages whose calls are followed. The large pane is the map one level
+// further in (who uses the file, how its functions call each other, what it uses) or its code.
+// The panel says what the file is and lists its functions; one opens in place, and "See what
+// happens when it runs" goes on to its flow.
 import type { FileAi } from "../lib/aiRuns";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FileView } from "../ipc/bindings/FileView";
 import type { SymbolTarget } from "../ipc/bindings/SymbolTarget";
 import { asRead, groupCards, isRuntimeModule, relations, searchText, symbolIndex, usesByName, type Order, type Rel } from "../lib/cards";
 import { cardState, focusSets, type Target } from "../lib/focus";
 import { lineRange, plural } from "../lib/format";
-import { detailForKey, getPrefs, setPrefs, subscribePrefs, type Detail } from "../lib/prefs";
+import { scrollBack, useKeep, type Slot } from "../lib/kept";
 import { indexTargets } from "../lib/sig";
 import { prefersReducedMotion } from "../lib/theme";
 import type { CodeContext } from "../editor/EditorHost";
 import { CodeView } from "../editor/CodeView";
-import { AiMark, Eyebrow, RichText, Seg } from "../components/ui";
+import { Icon } from "../components/Icon";
+import { Seg } from "../components/ui";
+import { SideSplit, useSide } from "../story/SideSplit";
 import { Menu } from "../components/Menu";
 import { usePeek, type PeekSubject, type SymbolPeek } from "../components/Peek";
-import { FileHeader } from "./FileHeader";
+import { FileAbout } from "./FileAbout";
 import { FunctionCard } from "./FunctionCard";
 import { Inside } from "./Inside";
 import { Neighbourhood } from "./Neighbourhood";
-import { Splitter, initialSplit } from "./Splitter";
 import type { TypeLinkHandlers } from "./Signature";
 import "./file.css";
 
-/** Where the reader is, for the location history. */
-export interface WorkbenchLocation {
-  selection: string | null;
-  scroll: number;
-}
-
 export interface WorkbenchProps {
   view: FileView;
-  /** A symbol to focus when the file opens (from search, a link or go to definition). */
+  slot: Slot;
+  /** A symbol to open with the file (from search, a link or go to definition). */
   focusName?: string | null;
   focusLine?: number | null;
-  /** Changes on every open, so the same symbol can be focused again. */
-  focusNonce?: number;
-  /** Restore a previous selection and scroll (Back, Forward). Changes with `restoreNonce`. */
-  restore?: WorkbenchLocation | null;
-  restoreNonce?: number;
+  /** Changes when the place that is already shown is asked for again. */
+  nudge: number;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
-  /** What happens when a function runs: its story, across files. */
-  onOpenStory(path: string, unit: string): void;
-  /** Record the current location before an in-file go to definition. */
-  onPushHistory(): void;
-  /** Lets the app read the current location when it records history. */
-  registerLocation(get: (() => WorkbenchLocation) | null): void;
-  /** Open the AI panel (the "Turn on AI…" line). */
+  /** What happens when a function runs, across files. */
+  onOpenFlow(path: string, unit: string): void;
   onOpenAi(): void;
-  /** What the summary line shows for this file. */
   ai: FileAi;
-  /** Summarize this file now. */
+  /** Have this file described now. */
   onSummarize(): void;
 }
 
-/** The right pane: the file's neighbourhood, or its code. */
+/** How the page looked when it was left. */
+interface Kept {
+  sel: Target | null;
+  tab: Tab;
+  line: number | null;
+  allOpen: boolean;
+  code: string[];
+  q: string;
+  order: Order;
+  types: boolean;
+  imports: boolean;
+  scroll: [number, number];
+}
+
+/** The large pane: the map around and inside the file, or its code. */
 type Tab = "around" | "code";
 
-const usePrefs = () => useSyncExternalStore(subscribePrefs, getPrefs);
 const NO_RELS: Rel[] = [];
 
-export function Workbench({ view: sent, focusName, focusLine, focusNonce, restore, restoreNonce, onOpenFile, onOpenStory, onPushHistory, registerLocation, onOpenAi, ai, onSummarize }: WorkbenchProps) {
+export function Workbench({ view: sent, slot, focusName, focusLine, nudge, onOpenFile, onOpenFlow, onOpenAi, ai, onSummarize }: WorkbenchProps) {
   const view = useMemo(() => asRead(sent), [sent]);
   const path = view.path;
   const cards = view.functions;
-  const prefs = usePrefs();
-  const detail = prefs.detail;
   const peek = usePeek();
   const [sel, setSel] = useState<Target | null>(null);
   const [hover, setHover] = useState<string | null>(null);
@@ -79,18 +75,19 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
   const [allOpen, setAllOpen] = useState(false);
   const [importsOf, setImportsOf] = useState<Set<string>>(new Set());
   const [moreParams, setMoreParams] = useState<Set<string>>(new Set());
-  const [typesOpen, setTypesOpen] = useState(false);
+  const [typesOpen, setTypesOpen] = useState(cards.length === 0);
   const [importsOpen, setImportsOpen] = useState(false);
   const [typeFocus, setTypeFocus] = useState<{ name: string; nonce: number } | null>(null);
   const [tab, setTab] = useState<Tab>("around");
   const [reveal, setReveal] = useState<{ line: number; nonce: number } | null>(null);
   const [usesFocus, setUsesFocus] = useState<{ name: string; nonce: number } | null>(null);
-  const [codeStep, setCodeStep] = useState<{ card: string; line: number; nonce: number } | null>(null);
-  const leftRef = useRef<HTMLDivElement>(null);
+  const seenNudge = useRef(nudge);
+  const listRef = useRef<HTMLElement>(null);
+  const aroundRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
-  const mainRef = useRef<HTMLDivElement>(null);
-  const [split] = useState(initialSplit);
+  const page = useRef<HTMLDivElement>(null);
+  const side = useSide(page, "isoline.file.side", 40);
 
   const syms = useMemo(() => symbolIndex(view), [view]);
   const idx = useMemo(() => indexTargets(view.targets ?? []), [view]);
@@ -105,33 +102,11 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
   const matches = useMemo(() => new Set(cards.filter((c) => !query || texts.get(c.name)!.includes(query)).map((c) => c.name)), [cards, texts, query]);
   const S = useMemo(() => (sel ? focusSets(cards, sel, { transitive: false, showTypes: true }) : null), [sel, cards]);
 
-  // Reset per-file state when another file opens (per-card overrides are session-only).
-  useEffect(() => {
-    setSel(null);
-    setHover(null);
-    setOpenCode(new Set());
-    setAllOpen(false);
-    setImportsOf(new Set());
-    setMoreParams(new Set());
-    setTypesOpen(cards.length === 0);
-    setImportsOpen(false);
-    setTypeFocus(null);
-    setCodeStep(null);
-    setUsesFocus(null);
-    setQ("");
-  }, [path, cards.length]);
-
-  // The app records history from here: the selected card and how far the list is scrolled.
-  const selRef = useRef(sel);
-  selRef.current = sel;
-  useEffect(() => {
-    registerLocation(() => ({ selection: selRef.current?.kind === "fn" ? selRef.current.id : null, scroll: leftRef.current?.scrollTop ?? 0 }));
-    return () => registerLocation(null);
-  }, [registerLocation]);
+  useKeep(slot, (): Kept => ({ sel, tab, line: tab === "code" ? (reveal?.line ?? null) : null, allOpen, code: [...openCode], q, order, types: typesOpen, imports: importsOpen, scroll: [listRef.current?.scrollTop ?? 0, aroundRef.current?.scrollTop ?? 0] }));
 
   const scrollCard = useCallback((name: string) => {
     const el = document.getElementById(`card-${name}`);
-    if (!el || !leftRef.current) return;
+    if (!el || !listRef.current) return;
     el.style.scrollMarginTop = (toolbarRef.current?.offsetHeight ?? 0) + 12 + "px";
     el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
   }, []);
@@ -143,7 +118,7 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
   }, []);
 
   const select = useCallback(
-    (t: Target | null, from: "graph" | "chip" | "list" | "code" | "history") => {
+    (t: Target | null, from: "graph" | "chip" | "list" | "code") => {
       setSel(t);
       setHover(null);
       if (!t) return;
@@ -151,7 +126,7 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
         // The code pane follows the selection: the function is shown where it starts.
         const start = byName.get(t.id)?.start;
         if (start) setReveal((r) => ({ line: start, nonce: (r?.nonce ?? 0) + 1 }));
-        if (from !== "list" && from !== "history") requestAnimationFrame(() => scrollCard(t.id));
+        if (from !== "list") requestAnimationFrame(() => scrollCard(t.id));
       } else {
         const first = groups.flatMap((g) => g.cards).find((f) => f.uses.includes(t.id) || f.typeUses.includes(t.id));
         if (first && from !== "list") requestAnimationFrame(() => scrollCard(first.name));
@@ -160,37 +135,39 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
     [scrollCard, groups, byName],
   );
 
-  // Open with a symbol or a line focused (search result, a use in another file, go to
-  // definition). A line is shown in the code pane: that line is the evidence.
+  // A visit starts here: as it was left, or at the symbol or line that was asked for. A line is
+  // shown in the code: that line is the evidence. The page stays mounted from one place in this
+  // file to the next.
   useEffect(() => {
-    if (!focusName && !focusLine) return;
-    const card = (focusName && byName.get(focusName)) || cards.find((c) => focusLine && c.start <= focusLine && focusLine <= c.end);
-    if (focusLine) revealLine(focusLine);
-    if (card) {
-      const t = setTimeout(() => {
-        select({ kind: "fn", id: card.name }, "chip");
-        if (focusLine) revealLine(focusLine);
-      }, 60);
-      return () => clearTimeout(t);
+    const k = nudge === seenNudge.current ? (slot.kept as Kept | null) : null;
+    seenNudge.current = nudge;
+    if (k) {
+      setSel(k.sel);
+      setTab(k.tab);
+      if (k.line) setReveal((r) => ({ line: k.line!, nonce: (r?.nonce ?? 0) + 1 }));
+      setAllOpen(k.allOpen);
+      setOpenCode(new Set(k.code));
+      setQ(k.q);
+      setOrder(k.order);
+      setTypesOpen(k.types);
+      setImportsOpen(k.imports);
+      requestAnimationFrame(() => {
+        scrollBack(listRef.current, k.scroll[0]);
+        scrollBack(aroundRef.current, k.scroll[1]);
+      });
+      return;
     }
-    if (focusName && typeNames.has(focusName)) {
+    if (!focusName && !focusLine) return;
+    setQ("");
+    const card = (focusName && byName.get(focusName)) || cards.find((c) => c.qualifiedName === focusName) || cards.find((c) => focusLine && c.start <= focusLine && focusLine <= c.end);
+    if (card) select({ kind: "fn", id: card.name }, "chip");
+    else if (focusName && typeNames.has(focusName)) {
       setTypesOpen(true);
       setTypeFocus({ name: focusName, nonce: Date.now() });
     }
-  }, [view, focusName, focusLine, focusNonce]);
-
-  // Back and Forward: the same card selected and the same scroll position.
-  useEffect(() => {
-    if (!restore) return;
-    if (restore.selection && byName.has(restore.selection)) select({ kind: "fn", id: restore.selection }, "history");
-    else select(null, "history");
-    let n = 0;
-    const apply = () => {
-      if (leftRef.current) leftRef.current.scrollTop = restore.scroll;
-      if (++n < 4) requestAnimationFrame(apply);
-    };
-    requestAnimationFrame(apply);
-  }, [restoreNonce]);
+    const line = focusLine ?? card?.start;
+    if (line) revealLine(line);
+  }, [slot.id, nudge]);
 
   // ---------- go to definition ----------
   const cardOf = useCallback(
@@ -215,29 +192,16 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
     [idx, view.langLabel, path, cardOf],
   );
 
-  /** Focus a function card, open its code and scroll to it. */
-  const revealCard = useCallback(
-    (name: string) => {
-      setOpenCode((s) => (s.has(name) ? s : new Set(s).add(name)));
-      select({ kind: "fn", id: name }, "code");
-      requestAnimationFrame(() => scrollCard(name));
-    },
-    [select, scrollCard],
-  );
-
   const goTo = useCallback(
     (name: string, target: SymbolTarget | null, anchor?: Element | null) => {
       peek.close();
       const t = target ?? idx.get(name) ?? null;
       if (byName.has(name) && (!t || t.origin === "local")) {
-        onPushHistory();
-        revealCard(name);
+        onOpenFile(path, { symbol: name });
         return;
       }
       if (typeNames.has(name) || (t?.origin === "local" && t.path === path)) {
-        onPushHistory();
-        setTypesOpen(true);
-        setTypeFocus({ name, nonce: Date.now() });
+        onOpenFile(path, { symbol: name, line: t?.start || view.types.find((x) => x.name === name)?.start || null });
         return;
       }
       if (t && (t.origin === "imported" || t.origin === "local") && t.path) {
@@ -246,7 +210,7 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
       }
       if (t && t.origin === "external" && anchor) peek.show(peekFor(name, t), anchor.getBoundingClientRect(), true);
     },
-    [peek, idx, byName, typeNames, path, onPushHistory, revealCard, onOpenFile, peekFor],
+    [peek, idx, byName, typeNames, path, view, onOpenFile, peekFor],
   );
   const goToRef = useRef(goTo);
   goToRef.current = goTo;
@@ -260,32 +224,22 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
     [idx, peekFor],
   );
 
-  // Keyboard: Esc clears, F focuses the filter, 1 and 2 pick the level.
+  // Esc closes what is open; f goes to the filter.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      const typing = t.closest("input, textarea, select, .monaco-editor, [contenteditable]");
+      const typing = t.closest("input, textarea, select, .monaco-editor, [contenteditable], .term-panel");
+      if (typing || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || t.closest("[role=dialog], dialog")) return;
       if (e.key === "Escape") {
-        if (t === filterRef.current && q) return;
-        if (document.querySelector(".search-pop, .iso-peek, .menu-pop")) return;
-        select(null, "list");
-        return;
-      }
-      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-      const d = detailForKey(e.key);
-      if (d) {
-        e.preventDefault();
-        setPrefs({ detail: d });
-        return;
-      }
-      if (e.key === "f") {
+        if (!document.querySelector(".search-pop, .iso-peek, .menu-pop, .popover")) select(null, "list");
+      } else if (e.key === "f") {
         e.preventDefault();
         filterRef.current?.focus();
       }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [select, q]);
+  }, [select]);
 
   const toggleIn = (set: React.Dispatch<React.SetStateAction<Set<string>>>) => (name: string) =>
     set((s) => {
@@ -300,12 +254,11 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
 
   const onHeader = useCallback(
     (name: string, cmd: boolean) => {
-      if (cmd) {
-        onPushHistory();
-        revealCard(name);
-      } else select(sel && sel.kind === "fn" && sel.id === name ? null : { kind: "fn", id: name }, "list");
+      if (cmd) toggleCode(name);
+      if (cmd || !(sel?.kind === "fn" && sel.id === name)) select({ kind: "fn", id: name }, "list");
+      else select(null, "list");
     },
-    [select, sel, revealCard, onPushHistory],
+    [select, sel, toggleCode],
   );
   const onTarget = useCallback(
     (t: Target, cmd: boolean) => {
@@ -314,16 +267,13 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
     },
     [select, idx],
   );
-  /** A call between two cards: open the caller's code at the calling line, and focus the other. */
+  /** A call between two functions: the calling line in the code, and the other one opened. */
   const onCallLine = useCallback(
-    (caller: string, line: number, other: string) => {
-      onPushHistory();
-      setOpenCode((s) => (s.has(caller) ? s : new Set(s).add(caller)));
-      setCodeStep((c) => ({ card: caller, line, nonce: (c?.nonce ?? 0) + 1 }));
-      setSel({ kind: "fn", id: other });
-      setHover(null);
+    (_caller: string, line: number, other: string) => {
+      select({ kind: "fn", id: other }, "chip");
+      revealLine(line);
     },
-    [onPushHistory],
+    [select, revealLine],
   );
   const onShowUses = useCallback((name: string) => {
     setTab("around");
@@ -360,195 +310,120 @@ export function Workbench({ view: sent, focusName, focusLine, focusNonce, restor
   );
   const cardContexts = useMemo(() => new Map(cards.map((c) => [c.name, { ...codeContext, self: c.name }])), [cards, codeContext]);
 
-  const nDeps = S ? S.deps.size : 0;
-  const nUsers = S ? S.users.size : 0;
   const selFn = sel?.kind === "fn" ? sel.id : null;
 
   return (
-    <div className="workbench">
-      <FileHeader view={view} />
-      <div className="main" ref={mainRef} style={{ ["--left" as string]: split + "%" }}>
-        <div className="pane-left" ref={leftRef}>
-          <div className="inner">
-            <Overview view={view} prefs={prefs} onOpenAi={onOpenAi} ai={ai} onSummarize={onSummarize} />
-
-            <div className="toolbar" role="toolbar" aria-label="List controls" ref={toolbarRef}>
-              <input ref={filterRef} className="search" type="search" placeholder="Filter functions (f)" aria-label="Filter functions" value={q} onChange={(e) => setQ(e.target.value)} />
-              <Seg
-                label="Detail"
-                value={detail}
-                onChange={(d: Detail) => setPrefs({ detail: d })}
-                options={[
-                  ["glance", "List", "One row per function (1)"],
-                  ["read", "Cards", "Who calls it, its signature and what it calls (2)"],
-                ]}
-              />
-              <Menu
-                label={order === "role" ? "By use" : "File order"}
-                ariaLabel="Order"
-                align="left"
-                items={[
-                  { kind: "radio", label: "By use", checked: order === "role", onSelect: () => setOrder("role") },
-                  { kind: "radio", label: "File order", checked: order === "file", onSelect: () => setOrder("file") },
-                  { kind: "sep" },
-                  {
-                    kind: "action",
-                    label: allOpen ? "Hide all code" : "Show all code",
-                    onSelect: () => {
-                      const next = !allOpen;
-                      setAllOpen(next);
-                      setOpenCode(next ? new Set(cards.map((c) => c.name)) : new Set());
-                      if (next) setPrefs({ detail: "read" });
-                    },
-                  },
-                ]}
-              />
-              {sel && (
-                <div className="focusbar">
-                  <span>
-                    Focused on <code>{sel.kind === "sym" ? (syms.get(sel.id)?.label ?? sel.id) : sel.id}</code> · <span className="fb-dep">calls {nDeps} here</span> · <span className="fb-user">{sel.kind === "sym" ? `used by ${nUsers}` : `called by ${nUsers} here`}</span>
-                  </span>
-                  <button type="button" className="iso-btn quiet" onClick={() => select(null, "list")}>
-                    Clear (Esc)
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {!prefs.hintSeen && (
-              <div className="hint-strip" role="note">
-                <span>Hover a type to see its definition. Click to go there, ⌘-click anything to open its definition, ⌘[ to come back. Hold ⌘ to see every link.</span>
-                <button type="button" className="iso-btn quiet" onClick={() => setPrefs({ hintSeen: true })}>
-                  Got it
-                </button>
-              </div>
-            )}
-
-            {cards.length === 0 && <p className="muted empty-note">No functions in this file. Its types and imports are listed below.</p>}
-            {query && matches.size === 0 && (
-              <p className="muted empty-note">
-                No function matches “{q}”.{" "}
-                <button type="button" className="iso-btn quiet" onClick={() => setQ("")}>
-                  Clear filter (Esc)
-                </button>
-              </p>
-            )}
-            {groups.map((g) => {
-              const visible = g.cards.filter((c) => matches.has(c.name));
-              return (
-                <section className={`group group-${detail}`} key={g.role} hidden={visible.length === 0}>
-                  <div className="group-h">
-                    <h2>{g.title}</h2>
-                    <span>
-                      {g.cards.length} · {g.subtitle}
-                    </span>
-                  </div>
-                  {g.cards.map((c) => (
-                    <FunctionCard
-                      key={c.name}
-                      card={c}
-                      path={path}
-                      state={cardState(c.name, sel, S)}
-                      hidden={!matches.has(c.name)}
-                      detail={detail}
-                      codeOpen={openCode.has(c.name)}
-                      syms={syms}
-                      codeContext={cardContexts.get(c.name)!}
-                      links={links}
-                      calls={rels.calls.get(c.name) ?? NO_RELS}
-                      callers={rels.callers.get(c.name) ?? NO_RELS}
-                      use={uses.get(c.qualifiedName)}
-                      importsOpen={importsOf.has(c.name)}
-                      allParams={moreParams.has(c.name)}
-                      stepLine={codeStep && codeStep.card === c.name ? codeStep.line : null}
-                      stepNonce={codeStep && codeStep.card === c.name ? codeStep.nonce : 0}
-                      onToggleCode={toggleCode}
-                      onToggleImports={toggleImports}
-                      onMoreParams={onMoreParams}
-                      onHeader={onHeader}
-                      onTarget={onTarget}
-                      onCallLine={onCallLine}
-                      onPreview={setHover}
-                      onOpenFile={openFileCb}
-                      onOpenStory={onOpenStory}
-                      onShowUses={onShowUses}
-                    />
-                  ))}
-                </section>
-              );
-            })}
-
-            {(detail !== "glance" || cards.length === 0) && (
-              <>
-                <LocalTypes view={view} context={codeContext} open={typesOpen} onToggle={setTypesOpen} focus={typeFocus} />
-                <Imports view={view} context={codeContext} open={importsOpen} onToggle={setImportsOpen} onOpenFile={(p) => onOpenFile(p)} onTarget={(t) => select(t, "chip")} />
-              </>
-            )}
-          </div>
+    <div className={`split ${side.below ? "below" : "beside"}`} ref={page} style={side.style}>
+      <div className="f-main">
+        <div className="f-bar">
+          <Seg
+            label="Show"
+            value={tab}
+            onChange={setTab}
+            options={[
+              ["around", "Map", "Who uses this file, how its functions call each other, and what it uses"],
+              ["code", "Code", "The whole file"],
+            ]}
+          />
+          <span className="caption">{tab === "around" ? "Click a function to open it on the right." : "Hover a name for its definition, click it to go there."}</span>
         </div>
-
-        <Splitter target={mainRef} />
-
-        <div className="pane-right">
-          <div className="rbar">
-            <div className="tabs" role="tablist" aria-label="Beside the cards">
-              <button type="button" role="tab" aria-selected={tab === "around"} onClick={() => setTab("around")} title="What it is for, who uses it, what it depends on">
-                Neighbourhood
-              </button>
-              <button type="button" role="tab" aria-selected={tab === "code"} onClick={() => setTab("code")} title="The whole file">
-                Code
-              </button>
-            </div>
-            <span className="rbar-note" title="Calls are possible calls read from the source, the same ones each function's story shows.">
-              {tab === "around" ? "Read from the code. No model wrote this." : `${view.name}, ${plural(view.lines, "line")}`}
-            </span>
+        <div className="stage">
+          <div className="nb-scroll" hidden={tab !== "around"} ref={aroundRef}>
+            <Neighbourhood
+              view={view}
+              focus={usesFocus}
+              onOpenFile={onOpenFile}
+              onReveal={revealLine}
+              onSymbol={onSymbol}
+              inside={<Inside cards={cards} links={view.links} users={users} sel={selFn} hover={hover} onSelect={(n) => select(n ? { kind: "fn", id: n } : null, "graph")} onHover={setHover} onCallLine={onCallLine} />}
+            />
           </div>
-          <div className="stage">
-            <div className="nb-scroll" hidden={tab !== "around"}>
-              <Neighbourhood
-                view={view}
-                focus={usesFocus}
-                onOpenFile={onOpenFile}
-                onReveal={revealLine}
-                onSymbol={onSymbol}
-                inside={<Inside cards={cards} links={view.links} users={users} sel={selFn} hover={hover} onSelect={(n) => select(n ? { kind: "fn", id: n } : null, "graph")} onHover={setHover} onCallLine={onCallLine} />}
-              />
+          {tab === "code" && (
+            <div className="whole-file">
+              <CodeView key={path} path={path} fit={false} context={codeContext} stepLine={reveal?.line ?? null} stepNonce={reveal?.nonce ?? 0} ariaLabel={`${view.name}, whole file`} />
             </div>
-            {tab === "code" && (
-              <div className="whole-file">
-                <CodeView key={path} path={path} fit={false} context={codeContext} stepLine={reveal?.line ?? null} stepNonce={reveal?.nonce ?? 0} ariaLabel={`${view.name}, whole file`} />
-              </div>
-            )}
-          </div>
+          )}
         </div>
       </div>
-    </div>
-  );
-}
 
-/** Model text about the file, when there is some, and the line that says whether summaries are on. */
-function Overview({ view, prefs, onOpenAi, ai, onSummarize }: { view: FileView; prefs: ReturnType<typeof getPrefs>; onOpenAi(): void; ai: FileAi; onSummarize(): void }) {
-  const [more, setMore] = useState(false);
-  const aiLine = ai.kind !== "none" && !(ai.kind === "off" && prefs.aiNoticeHidden);
-  if (!view.overview && !aiLine) return null;
-  return (
-    <section className={`overview${view.overview ? "" : " overview-quiet"}`} aria-labelledby="ov-h">
-      {view.overview && (
-        <>
-          <Eyebrow id="ov-h">What this file does</Eyebrow>
-          <p className={!more ? "clamp3" : undefined}>
-            <RichText text={view.overview.text} />
-            <AiMark model={view.overview.model} />
-          </p>
-          {!more && (
-            <button type="button" className="link-quiet" onClick={() => setMore(true)}>
-              More
-            </button>
+      <SideSplit side={side} label="Resize the panel" />
+
+      <aside className="f-side" ref={listRef} aria-label="This file and its functions">
+        <div className="side-sec">
+          <FileAbout view={view} ai={ai} onOpenAi={onOpenAi} onSummarize={onSummarize} onReveal={revealLine} />
+          {cards.length > 0 && (
+            <div className="toolbar" role="toolbar" aria-label="Function list" ref={toolbarRef}>
+              <div className="searchbox">
+                <Icon name="search" />
+                <input ref={filterRef} className="iso-search" type="text" placeholder={`Filter ${plural(cards.length, "function")}`} aria-label="Filter functions (f)" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), q ? setQ("") : e.currentTarget.blur())} />
+              </div>
+              <Menu
+                bare
+                label={<Icon name="more" />}
+                ariaLabel="How the list looks"
+                title="Order, and open all"
+                items={[
+                  { kind: "radio", label: "Used from outside first", checked: order === "role", onSelect: () => setOrder("role") },
+                  { kind: "radio", label: "In the order of the file", checked: order === "file", onSelect: () => setOrder("file") },
+                  { kind: "sep" },
+                  { kind: "toggle", label: "Open every function", checked: allOpen, onSelect: () => setAllOpen(!allOpen) },
+                ]}
+              />
+            </div>
           )}
-        </>
-      )}
-      {aiLine && <AiLine ai={ai} hidden={prefs.aiNoticeHidden} onOpenAi={onOpenAi} onSummarize={onSummarize} id={view.overview ? undefined : "ov-h"} />}
-    </section>
+          {cards.length === 0 && <p className="muted">No functions here. Its types and imports are below.</p>}
+          {query && matches.size === 0 && (
+            <p className="muted">
+              No function matches “{q}”.{" "}
+              <button type="button" className="link-quiet accentish" onClick={() => setQ("")}>
+                Clear
+              </button>
+            </p>
+          )}
+          {groups.map((g) => {
+            const visible = g.cards.filter((c) => matches.has(c.name));
+            return (
+              <section className="group" key={g.role} hidden={visible.length === 0}>
+                <h3 title={g.subtitle}>
+                  {g.title} <span>{g.cards.length}</span>
+                </h3>
+                {g.cards.map((c) => (
+                  <FunctionCard
+                    key={c.name}
+                    card={c}
+                    path={path}
+                    state={cardState(c.name, sel, S)}
+                    hidden={!matches.has(c.name)}
+                    open={allOpen || selFn === c.name}
+                    codeOpen={openCode.has(c.name)}
+                    syms={syms}
+                    codeContext={cardContexts.get(c.name)!}
+                    links={links}
+                    calls={rels.calls.get(c.name) ?? NO_RELS}
+                    callers={rels.callers.get(c.name) ?? NO_RELS}
+                    use={uses.get(c.qualifiedName)}
+                    importsOpen={importsOf.has(c.name)}
+                    allParams={moreParams.has(c.name)}
+                    onToggleCode={toggleCode}
+                    onToggleImports={toggleImports}
+                    onMoreParams={onMoreParams}
+                    onHeader={onHeader}
+                    onTarget={onTarget}
+                    onCallLine={onCallLine}
+                    onPreview={setHover}
+                    onOpenFile={openFileCb}
+                    onOpenFlow={onOpenFlow}
+                    onShowUses={onShowUses}
+                  />
+                ))}
+              </section>
+            );
+          })}
+          <LocalTypes view={view} context={codeContext} open={typesOpen} onToggle={setTypesOpen} focus={typeFocus} />
+          <Imports view={view} context={codeContext} open={importsOpen} onToggle={setImportsOpen} onOpenFile={(p) => onOpenFile(p)} onTarget={(t) => select(t, "chip")} />
+        </div>
+      </aside>
+    </div>
   );
 }
 
@@ -565,7 +440,7 @@ function LocalTypes({ view, context, open, onToggle, focus }: { view: FileView; 
   return (
     <details className="misc" open={open} ref={ref} onToggle={(e) => onToggle((e.target as HTMLDetailsElement).open)}>
       <summary>
-        Local types<span>{plural(view.types.length, "declaration")}</span>
+        Types<span>{plural(view.types.length, "declaration")}</span>
       </summary>
       <div className="tlist">
         {view.types.map((t) => (

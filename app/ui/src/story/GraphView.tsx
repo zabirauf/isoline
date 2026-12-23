@@ -13,6 +13,11 @@ export interface GraphViewProps {
   litLink: (l: GLink) => boolean;
   litNode: (n: GNode) => boolean;
   dim: boolean;
+  /** Null fits the width. */
+  zoom: number | null;
+  onZoom(z: number | null): void;
+  /** Where the reader left it. */
+  startAt: { top: number; left: number } | null;
   onLink(l: GLink): void;
   onNode(n: GNode): void;
   onClear(): void;
@@ -23,7 +28,8 @@ const ZOOMS = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.15, 1.3, 1.5];
 export function GraphView(p: GraphViewProps) {
   const box = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
-  const [zoom, setZoom] = useState<number | null>(null);
+  const { zoom, onZoom: setZoom } = p;
+  const startAt = useRef(p.startAt);
   useLayoutEffect(() => {
     const el = box.current!;
     const read = () => setW(el.clientWidth);
@@ -49,6 +55,12 @@ export function GraphView(p: GraphViewProps) {
     // Keep what is selected in view when the drawing changes under it.
     const el = box.current;
     const hit = graph?.nodes.find(p.litNode);
+    if (el && graph && startAt.current) {
+      el.scrollTop = startAt.current.top;
+      el.scrollLeft = startAt.current.left;
+      startAt.current = null;
+      return;
+    }
     if (!el || !hit) return;
     const y = hit.y * z;
     if (y < el.scrollTop || y + hit.h * z > el.scrollTop + el.clientHeight) el.scrollTop = Math.max(0, y - el.clientHeight / 3);

@@ -3,6 +3,8 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { CodeView } from "../editor/CodeView";
 import type { CodeContext } from "../editor/EditorHost";
 import { Seg, FilePath } from "../components/ui";
+import type { AiSays } from "../lib/aiTexts";
+import { Says } from "./PathPage";
 import { plural } from "../lib/format";
 import { describePart, packageOf, storeOf } from "../lib/storyParts";
 import { REACH_WORD } from "../lib/storyMermaid";
@@ -18,6 +20,8 @@ export type Subject =
 
 export interface InspectorProps {
   subject: Subject;
+  /** What a model wrote about the selected function, when its authors wrote nothing. */
+  says: AiSays | null;
   name: (id: string) => string;
   renamed: Record<string, string>;
   notes: Record<string, string>;
@@ -25,7 +29,7 @@ export interface InspectorProps {
   type: string | null;
   onType(type: string | null): void;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
-  onOpenStory(path: string, unit: string): void;
+  onOpenFlow(path: string, unit: string): void;
   onToggle(rowId: string, open: boolean): void;
   onHide(key: string, hide: boolean): void;
   onHidePart(id: string, hide: boolean): void;
@@ -107,9 +111,9 @@ function CallInfo(p: InspectorProps & { s: Extract<Subject, { t: "call" }>; call
   const doc = firstSentence(t?.doc);
   return (
     <>
-      <div className="eyebrow">{root ? "Starts here" : t ? (matchOf(call) === "name" ? "Likely call" : "Call") : call.item.resolution === "external" ? "Call to a package" : "Unknown call"}</div>
+      <div className="caption">{root ? "Starts here" : t ? (matchOf(call) === "name" ? "Likely call" : "Call") : call.item.resolution === "external" ? "Call to a package" : "Unknown call"}</div>
       <h2 className="st-name">{t ? t.name : callText(call)}</h2>
-      {doc && <p className="st-doc">{doc}</p>}
+      {doc ? <p className="st-doc">{doc}</p> : <Says says={p.says} />}
       {t && <Data t={t} type={p.type} onType={p.onType} />}
       {!t && call.item.resolution === "external" && <p className="st-doc">{packageWords(call)}</p>}
       {!t && call.item.resolution === "unknown" && (
@@ -127,12 +131,12 @@ function CallInfo(p: InspectorProps & { s: Extract<Subject, { t: "call" }>; call
       <div className="row-btns">
         {t && (
           <button type="button" className="iso-btn" onClick={() => p.onOpenFile(t.path, { line: t.start, symbol: t.name })}>
-            Open file
+            Open the file
           </button>
         )}
         {t && !root && (
-          <button type="button" className="iso-btn" onClick={() => p.onOpenStory(t.path, t.name)}>
-            Make this the start
+          <button type="button" className="iso-btn" onClick={() => p.onOpenFlow(t.path, t.name)}>
+            Start from here
           </button>
         )}
         {s.openable && !root && (
@@ -216,7 +220,7 @@ function PartInfo(p: InspectorProps & { s: Extract<Subject, { t: "part" }> }) {
   const single = s.id.startsWith("fn:") ? s.calls.find((c) => c.target)?.target : null;
   return (
     <>
-      <div className="eyebrow">{d.kind === "package" ? "Package" : s.id.startsWith("fo:") ? "Folder" : s.id.startsWith("fi:") ? "File" : s.id.startsWith("cl:") ? "Type" : "Function"}</div>
+      <div className="caption">{d.kind === "package" ? "Package" : s.id.startsWith("fo:") ? "Folder" : s.id.startsWith("fi:") ? "File" : s.id.startsWith("cl:") ? "Type" : "Function"}</div>
       <h2 className="st-name">{p.name(s.id)}</h2>
       {d.path !== null && <div className="caption">{d.path || "the top folder"}</div>}
       <p className="st-doc">
@@ -230,8 +234,8 @@ function PartInfo(p: InspectorProps & { s: Extract<Subject, { t: "part" }> }) {
           </button>
         )}
         {single && (
-          <button type="button" className="iso-btn" onClick={() => p.onOpenStory(single.path, single.name)}>
-            Make this the start
+          <button type="button" className="iso-btn" onClick={() => p.onOpenFlow(single.path, single.name)}>
+            Start from here
           </button>
         )}
         {s.canFold && (
@@ -264,7 +268,7 @@ function LinkInfo(p: InspectorProps & { s: Extract<Subject, { t: "link" }> }) {
   const likely = s.calls.filter((c) => matchOf(c) === "name").length;
   return (
     <>
-      <div className="eyebrow">Link</div>
+      <div className="caption">Link</div>
       <h2 className="st-name">
         {p.name(s.from)} <span className="muted">calls</span> {p.name(s.to)}
       </h2>
@@ -279,7 +283,7 @@ function BlockInfo(p: InspectorProps & { s: Extract<Subject, { t: "block" }> }) 
   const { s } = p;
   return (
     <>
-      <div className="eyebrow">{BLOCK_WORD[s.op] ?? "Block"}</div>
+      <div className="caption">{BLOCK_WORD[s.op] ?? "Block"}</div>
       <h2 className="st-name">{s.text || s.op}</h2>
       <div className="row-btns">
         <button type="button" className="iso-btn" onClick={() => p.onToggle(s.rowId, !s.open)}>

@@ -1,6 +1,6 @@
-// A file's neighbourhood, in the order the map uses: who uses it on top, the file in the
-// middle, what it depends on below. Each use and each dependency opens the line that proves it.
-// Nothing here is model text: the purpose is the file's own comment, the rest is the index.
+// The map one level further in: who uses the file on top, its functions in the middle, what it
+// uses below. Each use and each dependency opens the line that proves it.
+// Nothing here is model text: it is all read from the index.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DepGroup } from "../ipc/bindings/DepGroup";
 import type { DepItem } from "../ipc/bindings/DepItem";
@@ -8,9 +8,10 @@ import type { FileView } from "../ipc/bindings/FileView";
 import type { SymbolUse } from "../ipc/bindings/SymbolUse";
 import type { UseGroup } from "../ipc/bindings/UseGroup";
 import { basename, dirname, fmtInt, plural } from "../lib/format";
-import { depCount, depSummary, fileFacts, folderLine, openAtStart, splitUses, useCount } from "../lib/neighbourhood";
+import { depCount, depSummary, folderLine, openAtStart, splitUses, useCount } from "../lib/neighbourhood";
 import { prefersReducedMotion } from "../lib/theme";
-import { Eyebrow, FilePath } from "../components/ui";
+import { Icon } from "../components/Icon";
+import { FilePath } from "../components/ui";
 
 /** Used symbols listed before "Show more". */
 const USES_SHOWN = 6;
@@ -57,38 +58,15 @@ export function Neighbourhood({ view, compact, inside, focus, onOpenFile, onReve
       else n.add(name);
       return n;
     });
-  const facts = fileFacts(view);
   const u = view.usedBy;
   const anyUse = u.files + u.testFiles > 0;
   const listed = all ? used : used.slice(0, USES_SHOWN);
-  const p = view.purpose;
 
   return (
     <div className={`nb${compact ? " nb-compact" : ""}`} ref={root}>
-      {(p || facts.length > 0) && (
-        <section className="nb-sec nb-purpose" aria-labelledby="nb-purpose-h">
-          <Eyebrow id="nb-purpose-h">What this file is for</Eyebrow>
-          {p ? (
-            <p className="nb-lead">{p.text}</p>
-          ) : (
-            view.tier !== "text" && <p className="muted nb-none">No comment at the top of the file says. What the code shows:</p>
-          )}
-          {facts.length > 0 && <p className={p ? "nb-facts" : "nb-facts nb-facts-lead"}>{facts.join(" ")}</p>}
-          {p && (
-            <p className="caption">
-              {p.doc ? "From the file's doc comment" : "From the first comment in the file"},{" "}
-              <button type="button" className="link-quiet" onClick={() => onReveal(p.start)}>
-                {p.end > p.start ? `lines ${p.start}–${p.end}` : `line ${p.start}`}
-              </button>
-              .
-            </p>
-          )}
-        </section>
-      )}
-
       <section className="nb-sec nb-used" aria-labelledby="nb-used-h">
         <div className="nb-h">
-          <h2 id="nb-used-h">Used by</h2>
+          <h3 id="nb-used-h">Used by</h3>
           <span>{anyUse ? useCount(u) : view.tier === "outline" ? "no use found" : "no other file"}</span>
         </div>
         {!anyUse && (
@@ -96,7 +74,7 @@ export function Neighbourhood({ view, compact, inside, focus, onOpenFile, onReve
             {view.tier === "text"
               ? "No file in the repo imports this one."
               : view.tier === "outline"
-                ? `No use found. ${view.langLabel} is in the outline tier: calls are not followed and few imports resolve to a file, so this says little.`
+                ? `No use found. Calls in ${view.langLabel} are not followed, so this says little.`
                 : "No other file in the repo calls or imports this one. It may be where a program starts, or be loaded in a way the index cannot follow."}
           </p>
         )}
@@ -150,7 +128,7 @@ function UseRow({ use, title, hint, open, onToggle, onOpenFile, onSymbol }: { us
     <li className={`nb-use${open ? " open" : ""}`} data-use={use.name}>
       <div className="nb-use-h">
         <button type="button" className="nb-twist" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} who uses ${title}`} onClick={onToggle}>
-          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+          <Icon name="forward" size={12} />
         </button>
         {use.name ? (
           <button type="button" className="nb-sym" onClick={() => onSymbol(use.name, use.line)} title={use.line ? `Line ${use.line} of this file` : "Passed on from another file"}>
@@ -220,7 +198,7 @@ function Depends({ view, compact, onOpenFile, onReveal }: { view: FileView; comp
   return (
     <section className="nb-sec nb-deps" aria-labelledby="nb-deps-h">
       <div className="nb-h">
-        <h2 id="nb-deps-h">Depends on</h2>
+        <h3 id="nb-deps-h">Uses</h3>
         <span>{groups.length ? depSummary(groups) : "nothing"}</span>
         {groups.length > 0 && (
           <button type="button" className="link-quiet nb-toggle" aria-pressed={showNames} onClick={() => setNames(!showNames)}>

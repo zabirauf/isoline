@@ -8,6 +8,7 @@ import type { GitStatus } from "../ipc/bindings/GitStatus";
 import { api } from "../ipc/api";
 import { fmtAgo, plural } from "../lib/format";
 import { validBranchName } from "../lib/refs";
+import { Icon } from "./Icon";
 import { PickList, useDismiss, type PickItem } from "./PickList";
 import { usePeek } from "./Peek";
 
@@ -117,6 +118,7 @@ export function BranchMenu({ status, onSwitched, onStatus, onCompare }: { status
           setError(null);
         }}
       >
+        <Icon name="branch" size={14} />
         <span className="branch-name">{cur}</span>
         {(status.ahead > 0 || status.behind > 0) && (
           <span className="branch-ab" aria-label={`${status.ahead} ahead, ${status.behind} behind ${status.upstream ?? "upstream"}`}>
@@ -136,9 +138,7 @@ export function BranchMenu({ status, onSwitched, onStatus, onCompare }: { status
             {dirty}
           </span>
         )}
-        <span className="caret" aria-hidden="true">
-          ▾
-        </span>
+        <Icon name="down" size={12} />
       </button>
       {open && (
         <div className="popover branch-pop menu-left" role="dialog" aria-label="Branches">
@@ -164,7 +164,7 @@ export function BranchMenu({ status, onSwitched, onStatus, onCompare }: { status
                 onCompare(null, null);
               }}
             >
-              Compare branches…
+              See what a branch changes
             </button>
           </div>
         </div>

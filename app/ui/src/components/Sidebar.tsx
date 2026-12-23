@@ -4,6 +4,7 @@ import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "re
 import type { ModuleInfo } from "../ipc/bindings/ModuleInfo";
 import type { TreeNode } from "../ipc/bindings/TreeNode";
 import { dirname, fmtInt, siblingEllipsis } from "../lib/format";
+import { Icon } from "./Icon";
 import { ModuleDot } from "./ui";
 import { usePeek } from "./Peek";
 
@@ -339,7 +340,7 @@ export const Sidebar = memo(function Sidebar({ repo, tree: fullTree, openPath, o
   return (
     <nav className="sidebar" aria-label="Source tree">
       <div className="side-h">
-        <span className="eyebrow">Files</span>
+        <h2>Files</h2>
         <span className="caption">{fmtInt(total)}</span>
       </div>
       {focusModule && (
@@ -386,7 +387,7 @@ export const Sidebar = memo(function Sidebar({ repo, tree: fullTree, openPath, o
             const beside = [rows[i - 1], rows[i + 1]].filter((o) => o && o.depth === r.depth).map((o) => o.node.name);
             const shown = siblingEllipsis(n.name, Math.max(4, Math.floor(room / (n.isDir ? monoCharWidth() * 1.05 : monoCharWidth()))), beside);
             const modName = n.module ? (moduleNames?.get(n.module) ?? n.module) : null;
-            const title = modName ? `${n.path} · module: ${modName}` : n.path;
+            const title = modName ? `${n.path} · group: ${modName}` : n.path;
             return (
               <div
                 key={n.path}
@@ -406,11 +407,13 @@ export const Sidebar = memo(function Sidebar({ repo, tree: fullTree, openPath, o
               >
                 {n.isDir ? (
                   <>
-                    <span className={`twisty${r.open ? " open" : ""}`}>›</span>
-                    {n.color && <ModuleDot color={n.color} title={`Module: ${modName}`} />}
+                    <span className={`twisty${r.open ? " open" : ""}`}>
+                      <Icon name="forward" size={12} />
+                    </span>
+                    {n.color && <ModuleDot color={n.color} title={`Folder group: ${modName}`} />}
                   </>
                 ) : (
-                  <ModuleDot color={n.color} title={modName ? `Module: ${modName}` : undefined} />
+                  <ModuleDot color={n.color} title={modName ? `Folder group: ${modName}` : undefined} />
                 )}
                 <span className="nm">{shown}</span>
                 {r.dir !== undefined && <span className="dirhint">{r.dir}</span>}

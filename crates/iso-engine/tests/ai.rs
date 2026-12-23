@@ -141,3 +141,59 @@ fn architecture_run_skips_file_summaries_and_is_kept() {
     let eng = Engine::open_with_data(src.path(), data.path()).unwrap();
     assert_eq!(eng.architecture().unwrap().unwrap().overview, a.overview);
 }
+
+#[test]
+fn stored_text_is_read_for_named_files_and_counted_without_a_call() {
+    let src = tempfile::tempdir().unwrap();
+    repo(src.path());
+    let data = tempfile::tempdir().unwrap();
+    let eng = Engine::open_with_data(src.path(), data.path()).unwrap();
+    eng.index().unwrap();
+    let ask = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| x.to_string()).collect() };
+    // No AI layer at all: nothing to say, and no error.
+    assert!(eng.ai_texts(&ask(&["pkg/util.py"])).unwrap().is_empty());
+
+    let mock = Arc::new(MockProvider::new());
+    let ai = Arc::new(AiEngine::open(&data.path().join("ai_cache.sqlite"), mock.clone()).unwrap());
+    eng.set_ai_hook(Some(Arc::new(AiLayer {
+        ai: Arc::clone(&ai),
+    })));
+    let before = eng.ai_coverage().unwrap();
+    assert_eq!((before.files_covered, before.modules_covered), (0, 0));
+    assert!(before.files >= 3 && !before.architecture);
+
+    eng.set_ai_enabled(true).unwrap();
+    eng.ai_run(&ai, AiScope::File, Some("pkg/util.py"), 1.0, &mut |_| {})
+        .unwrap();
+    // What was written stays readable with AI off again, and reading it calls nothing.
+    eng.set_ai_enabled(false).unwrap();
+    let calls = mock.calls();
+    let t = eng
+        .ai_texts(&ask(&["pkg/api.py", "pkg/util.py", "gone.py"]))
+        .unwrap();
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].path, "pkg/util.py");
+    assert!(t[0].overview.is_some());
+    let names: Vec<&str> = t[0].functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["helper", "other"]);
+    let after = eng.ai_coverage().unwrap();
+    assert_eq!((after.files_covered, after.functions_covered), (1, 2));
+    assert_eq!(mock.calls(), calls);
+}
+
+#[test]
+fn a_run_that_fails_says_why() {
+    let src = tempfile::tempdir().unwrap();
+    repo(src.path());
+    let data = tempfile::tempdir().unwrap();
+    let eng = Engine::open_with_data(src.path(), data.path()).unwrap();
+    eng.index().unwrap();
+    eng.set_ai_enabled(true).unwrap();
+    let mock =
+        MockProvider::with_responder(|_| Err(iso_ai::AiError::Provider("quota is used up".into())));
+    let ai = AiEngine::open(&data.path().join("ai_cache.sqlite"), Arc::new(mock)).unwrap();
+    let res = eng.ai_run(&ai, AiScope::File, Some("pkg/util.py"), 1.0, &mut |_| {});
+    let done = iso_engine::job_done(7, &res);
+    assert_eq!((done.job_id, done.stored), (7, 0));
+    assert!(done.error.unwrap().contains("quota is used up"));
+}

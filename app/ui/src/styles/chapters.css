@@ -1,7 +1,6 @@
 /* A comparison read chapter by chapter (compare/ChaptersView). Colors and fonts from tokens.css. */
-.cmp-views { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; }
-.cmp-views .iso-seg button { padding: 4px 12px; font-size: 12.5px; }
-.cmp-views .cmp-sum { flex: 1 1 320px; min-width: 0; }
+.cmp-views { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; min-height: 28px; }
+.chf-says { padding: 7px 14px 7px 28px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 19px; }
 
 .chp { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(250px, 24vw, 360px) minmax(0, 1fr); }
 .chp.one { grid-template-columns: minmax(0, 1fr); }
@@ -31,25 +30,20 @@
 .chp-item.on .chp-title { -webkit-line-clamp: none; }
 .chp-item.on .chp-sub { white-space: normal; overflow-wrap: anywhere; }
 .chp-meta { display: flex; flex-wrap: wrap; gap: 0 10px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.chp-meta .c-add, .chp-meta .c-del { font-family: var(--font-mono); font-size: 11px; }
+.chp-meta .c-add, .chp-meta .c-del { font-family: var(--font-mono); font-size: 11.5px; }
 .chp-kind { font-weight: 600; }
 .chp-files { list-style: none; margin: 0; padding: 0 6px 8px 30px; display: flex; flex-direction: column; }
 .chp-files button { width: 100%; display: flex; align-items: center; gap: 7px; border: 0; background: none; border-radius: 5px; padding: 2px 6px; text-align: left; color: var(--ink); font: 12px var(--font-mono); cursor: pointer; min-width: 0; }
 .chp-files button:hover { color: var(--accent); }
 .chp-files button.cur { background: var(--surface); }
 .chp-files button.read { color: var(--muted); }
-.chp-files .cbadge { width: 15px; height: 15px; font-size: 9.5px; }
+.chp-files .cbadge { width: 15px; height: 15px; font-size: 11.5px; }
 .chp-fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chp-none { padding: 8px 10px; }
-.chp-keys { flex: none; display: flex; gap: 14px; padding: 7px 14px; border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
-.chp-keys kbd { font: 11px var(--font-mono); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; background: var(--bg); }
 
 /* the chapter */
 .chp-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .chp-tools { flex: none; display: flex; align-items: center; gap: 6px; padding: 7px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
-.chp-tools .iso-btn { padding: 3px 10px; font-size: 14px; line-height: 18px; }
-.chp-tools .iso-btn:disabled { opacity: .45; cursor: default; }
-.chp-tools .iso-seg button { padding: 4px 10px; font-size: 12px; }
 .chp-pos { margin-left: 6px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .chp.one .chp-pos { margin-left: 0; }
 /* The view keeps its own place when a diff above changes height (ChapterFile). */
@@ -77,7 +71,7 @@
 .chm-bar { fill: var(--cc); }
 .chm-name { font: 600 12px var(--font-mono); fill: var(--ink); }
 .chm-node.c-deleted .chm-name { text-decoration: line-through; }
-.chm-sub { font: 10.5px var(--font-body); fill: var(--muted); }
+.chm-sub { font: 11.5px var(--font-body); fill: var(--muted); }
 .chm-edge { fill: none; pointer-events: none; }
 .chm-edge.old { stroke: var(--muted); stroke-width: 1.2; opacity: .6; }
 .chm-edge.new { stroke: var(--loop); stroke-width: 1.8; }
@@ -86,7 +80,7 @@
 .chm-warn { cursor: pointer; }
 .chm-warn rect { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1; }
 .chm-warn:focus-visible rect { stroke-width: 2; }
-.chm-warn text { font: 700 10.5px var(--font-mono); fill: var(--warn); }
+.chm-warn text { font: 700 11.5px var(--font-mono); fill: var(--warn); }
 .chm-legend { display: flex; flex-wrap: wrap; gap: 2px 14px; }
 .chm-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .chm-legend i { width: 18px; border-top: 2px solid var(--loop); }
@@ -133,8 +127,7 @@
   .chp { display: flex; flex-direction: column; overflow: auto; }
   .chp-toc { flex: none; max-height: 240px; border-right: 0; border-bottom: 1px solid var(--line); }
   .chp-main { flex: 1 0 480px; }
-  .chp-keys { display: none; }
-}
+  }
 @media (prefers-reduced-motion: reduce) {
   .chp-bar span, .chf-chev, .chp.stale { transition: none; }
 }

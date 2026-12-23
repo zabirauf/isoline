@@ -71,11 +71,11 @@ describe("what the code shows", () => {
       functions: [fn("runReplyAgent", 75, 649), fn("logObservedDeliveryError", 651, 653), fn("tests.x", 1, 2, true)],
       usedBy: { files: 1, testFiles: 21, symbols: [use("runReplyAgent", 1, 21)], more: 0, whole: null },
     });
-    expect(facts).toEqual(["2 functions in 653 lines.", "Most used from other files: runReplyAgent (1 file).", "runReplyAgent is 575 of those lines."]);
+    expect(facts).toEqual(["2 functions.", "Most used from other files: runReplyAgent (1 file).", "runReplyAgent is 575 of those lines."]);
   });
 
   it("says nothing it does not know", () => {
     expect(fileFacts({ tier: "text", lines: 12, types: [], functions: [], usedBy: { files: 0, testFiles: 0, symbols: [], more: 0, whole: null } })).toEqual([]);
-    expect(fileFacts(lifecycle)[0]).toMatch(/^12 functions and 4 types in /);
+    expect(fileFacts(lifecycle)[0]).toMatch(/^12 functions and 4 types\.$/);
   });
 });

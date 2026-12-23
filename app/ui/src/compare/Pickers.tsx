@@ -7,9 +7,10 @@ import type { PullRequests } from "../ipc/bindings/PullRequests";
 import { api } from "../ipc/api";
 import { fmtAgo, fmtInt } from "../lib/format";
 import { refLabel, WORKTREE } from "../lib/refs";
+import { Icon } from "../components/Icon";
 import { PickList, useDismiss, type PickItem } from "../components/PickList";
 
-export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: "Base" | "Head"; value: string | null; refs: GitRefs | null; onPick(spec: string): void; allowWorktree: boolean }) {
+export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: "from" | "in"; value: string | null; refs: GitRefs | null; onPick(spec: string): void; allowWorktree: boolean }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -19,7 +20,7 @@ export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: 
     onPick(s);
   };
   const items: PickItem[] = [];
-  if (allowWorktree) items.push({ key: "wt", section: "", label: "Working tree", text: "working tree uncommitted", caption: "uncommitted changes on top of HEAD", current: value === WORKTREE, onPick: () => pick(WORKTREE) });
+  if (allowWorktree) items.push({ key: "wt", section: "", label: "Working tree", text: "working tree uncommitted", caption: "the files as they are on disk now", current: value === WORKTREE, onPick: () => pick(WORKTREE) });
   for (const b of refs?.branches ?? [])
     items.push({ key: "b:" + b.name, section: b.remote ? "Remote branches" : "Local branches", label: <code>{b.name}</code>, text: b.name, current: value === b.name, caption: <>{b.current ? <b className="pick-curtag">current · </b> : null}{b.subject} · {fmtAgo(b.date)}</>, onPick: () => pick(b.name) });
   for (const t of refs?.tags ?? []) items.push({ key: "t:" + t.name, section: "Tags", label: <code>{t.name}</code>, text: t.name, current: value === t.name, caption: <>{t.sha} · {fmtAgo(t.date)}</>, onPick: () => pick(t.name) });
@@ -45,16 +46,13 @@ export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: 
   const label = value ? refLabel(value, refs) : "Choose…";
   return (
     <div className="menu ref-picker" ref={box}>
-      <button type="button" className="iso-btn menu-btn ref-btn" aria-haspopup="dialog" aria-expanded={open} aria-label={`${role}: ${label}`} onClick={() => setOpen(!open)}>
-        <span className="ref-role">{role}</span>
+      <button type="button" className="iso-btn menu-btn ref-btn" aria-haspopup="dialog" aria-expanded={open} aria-label={`${role === "in" ? "Changes in" : "Compared with"} ${label}`} onClick={() => setOpen(!open)}>
         <span className={value === WORKTREE ? "ref-val" : "ref-val mono"}>{label}</span>
-        <span className="caret" aria-hidden="true">
-          ▾
-        </span>
+        <Icon name="down" size={12} />
       </button>
       {open && (
-        <div className="popover branch-pop menu-left" role="dialog" aria-label={`${role} revision`}>
-          <PickList items={items} placeholder="Branch, tag or commit" extra={free} ariaLabel={`${role} revisions`} loading={!refs} empty="No branches or commits yet." />
+        <div className="popover branch-pop menu-left" role="dialog" aria-label={role === "in" ? "The side with the changes" : "What to compare it with"}>
+          <PickList items={items} placeholder="Branch, tag or commit" extra={free} ariaLabel="Revisions" loading={!refs} empty="No branches or commits yet." />
         </div>
       )}
     </div>
@@ -81,7 +79,7 @@ export function PrPicker({ value, onPick, github }: { value: PullRequest | null;
     label: (
       <>
         <span className="pr-num">#{p.number}</span> {p.title}
-        {p.draft && <span className="tier-mini pr-draft">draft</span>}
+        {p.draft && <span className="tag">draft</span>}
       </>
     ),
     text: `#${p.number} ${p.number} ${p.title} ${p.author} ${p.headRef}`,
@@ -109,7 +107,8 @@ export function PrPicker({ value, onPick, github }: { value: PullRequest | null;
           setOpen(!open);
         }}
       >
-        Pull requests <span className="caret" aria-hidden="true">▾</span>
+        Pull requests
+        <Icon name="down" size={12} />
       </button>
       {open && (
         <div className="popover branch-pop pr-pop menu-right" role="dialog" aria-label="Pull requests">

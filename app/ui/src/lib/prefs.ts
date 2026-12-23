@@ -1,14 +1,9 @@
 // Per-user preferences, one object under one localStorage key (never per file).
-// Spec: docs/ux/progressive-disclosure.md section 5.
-/** The reading list: one row per function, or whole cards. */
-export type Detail = "glance" | "read";
-
 export interface Prefs {
-  detail: Detail;
-  /** The first-run hint was dismissed. */
-  hintSeen: boolean;
-  /** "Summaries are off" line hidden for all files. */
-  aiNoticeHidden: boolean;
+  /** The guide was finished or skipped. It can be started again from Help. */
+  guideSeen: boolean;
+  /** The file tree is shown beside the page. */
+  files: boolean;
   /** Summarize a file when it opens, once AI is on for the repo (small runs only). */
   aiAuto: boolean;
   /** The developer panel is open. */
@@ -25,7 +20,7 @@ export interface Prefs {
 }
 
 export const PREFS_KEY = "isoline.prefs.v1";
-export const DEFAULT_PREFS: Prefs = { detail: "read", hintSeen: false, aiNoticeHidden: false, aiAuto: true, devPanel: false, confirmCost: true, askAboveUsd: 1, termOpen: false, termDock: "bottom", termHeight: 280, termWidth: 520 };
+export const DEFAULT_PREFS: Prefs = { guideSeen: false, files: false, aiAuto: true, devPanel: false, confirmCost: true, askAboveUsd: 1, termOpen: false, termDock: "bottom", termHeight: 280, termWidth: 520 };
 
 /** The subset of Storage the prefs need, so tests can pass a plain object. */
 export interface KeyValueStore {
@@ -52,12 +47,10 @@ export function loadPrefs(s: KeyValueStore | null = store()): Prefs {
   const p = { ...DEFAULT_PREFS };
   if (raw && typeof raw === "object") {
     const r = raw as Record<string, unknown>;
-    // "dig" was a third level: what it showed is on the cards now.
-    if (r.detail === "glance" || r.detail === "read") p.detail = r.detail;
     if (r.termDock === "bottom" || r.termDock === "side") p.termDock = r.termDock;
     for (const k of ["termHeight", "termWidth"] as const) if (typeof r[k] === "number" && Number.isFinite(r[k]) && (r[k] as number) >= 100) p[k] = r[k] as number;
     if (typeof r.askAboveUsd === "number" && Number.isFinite(r.askAboveUsd) && r.askAboveUsd >= 0) p.askAboveUsd = r.askAboveUsd;
-    for (const k of ["hintSeen", "aiNoticeHidden", "aiAuto", "devPanel", "confirmCost", "termOpen"] as const) if (typeof r[k] === "boolean") p[k] = r[k] as boolean;
+    for (const k of ["guideSeen", "files", "aiAuto", "devPanel", "confirmCost", "termOpen"] as const) if (typeof r[k] === "boolean") p[k] = r[k] as boolean;
   }
   return p;
 }
@@ -88,9 +81,4 @@ export function setPrefs(patch: Partial<Prefs>) {
 export function subscribePrefs(f: Listener): () => void {
   listeners.add(f);
   return () => listeners.delete(f);
-}
-
-/** Keys 1 and 2 pick a level when the reader is not typing. */
-export function detailForKey(key: string): Detail | null {
-  return key === "1" ? "glance" : key === "2" ? "read" : null;
 }

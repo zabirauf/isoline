@@ -1,10 +1,11 @@
 // Saving a drawing under a name, and the list of the ones saved in this repo.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Diagram } from "../ipc/bindings/Diagram";
+import { Icon } from "../components/Icon";
 import { useDismiss } from "../components/PickList";
 import { fmtAgo } from "../lib/format";
 
-const KIND = { sequence: "sequence", dataflow: "data flow", architecture: "architecture" } as const;
+const KIND = { sequence: "Sequence", dataflow: "Data flow", architecture: "Architecture" } as const;
 
 export function SaveButton({ saved, dirty, disabled, title, onSave }: { saved: Diagram | null; dirty: boolean; disabled: boolean; title: string; onSave(title: string, asNew: boolean): Promise<void> }) {
   const [open, setOpen] = useState(false);
@@ -60,69 +61,38 @@ export function SaveButton({ saved, dirty, disabled, title, onSave }: { saved: D
   );
 }
 
-export function SavedList({ list, current, onOpen, onDelete }: { list: Diagram[]; current: string | null; onOpen(d: Diagram): void; onDelete(id: string): void }) {
-  const [open, setOpen] = useState(false);
+/** The drawings saved in this repo, to open or delete. */
+export function SavedList({ list, onOpen, onDelete }: { list: Diagram[]; onOpen(d: Diagram): void; onDelete(id: string): void }) {
   const [asking, setAsking] = useState<string | null>(null);
-  const box = useRef<HTMLDivElement>(null);
-  const close = useCallback(() => {
-    setOpen(false);
-    setAsking(null);
-  }, []);
-  useDismiss(open, close, box);
-  if (!list.length) return null;
   return (
-    <div className="menu" ref={box}>
-      <button type="button" className="iso-btn quiet" aria-expanded={open} aria-haspopup="dialog" onClick={() => (open ? close() : setOpen(true))}>
-        Saved diagrams ({list.length}) <span className="caret">▾</span>
-      </button>
-      {open && (
-        <div className="popover st-saved" role="dialog" aria-label="Saved diagrams">
-          <ul>
-            {list.map((d) => (
-              <li key={d.id} className={d.id === current ? "on" : undefined}>
-                {asking === d.id ? (
-                  <div className="st-ask">
-                    <span>Delete “{d.title}”?</span>
-                    <button
-                      type="button"
-                      className="iso-btn"
-                      autoFocus
-                      onClick={() => {
-                        onDelete(d.id);
-                        setAsking(null);
-                      }}
-                    >
-                      Delete
-                    </button>
-                    <button type="button" className="iso-btn quiet" onClick={() => setAsking(null)}>
-                      Keep
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="st-pick"
-                      onClick={() => {
-                        onOpen(d);
-                        close();
-                      }}
-                    >
-                      <b>{d.title}</b>
-                      <span className="muted">
-                        {KIND[d.kind]} · <code>{d.unit}</code> · {fmtAgo(d.updatedAt)}
-                      </span>
-                    </button>
-                    <button type="button" className="iso-btn quiet" aria-label={`Delete ${d.title}`} onClick={() => setAsking(d.id)}>
-                      Delete
-                    </button>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </div>
+    <ul className="saved">
+      {list.map((d) => (
+        <li key={d.id}>
+          {asking === d.id ? (
+            <div className="st-ask">
+              <span>Delete “{d.title}”?</span>
+              <button type="button" className="iso-btn" autoFocus onClick={() => (onDelete(d.id), setAsking(null))}>
+                Delete
+              </button>
+              <button type="button" className="iso-btn quiet" onClick={() => setAsking(null)}>
+                Keep
+              </button>
+            </div>
+          ) : (
+            <>
+              <button type="button" className="st-pick" onClick={() => onOpen(d)}>
+                <b>{d.title}</b>
+                <span className="caption">
+                  {KIND[d.kind]} of <code>{d.unit}</code>, {fmtAgo(d.updatedAt)}
+                </span>
+              </button>
+              <button type="button" className="icon-btn" aria-label={`Delete ${d.title}`} title="Delete" onClick={() => setAsking(d.id)}>
+                <Icon name="close" />
+              </button>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }

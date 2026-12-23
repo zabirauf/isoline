@@ -1,8 +1,8 @@
 // The pane beside the drawing: how wide it is, whether it is open, and the divider. On a narrow
 // page it goes below the drawing instead, where code still has a readable width.
 import { useCallback, useLayoutEffect, useMemo, useState, type CSSProperties, type RefObject } from "react";
+import { Icon } from "../components/Icon";
 
-const KEY = "isoline.story.side";
 const NARROW = 780;
 
 interface Stored {
@@ -21,18 +21,18 @@ export interface Side {
   setSize(pct: number): void;
 }
 
-function read(): Stored {
+function read(KEY: string, size: number): Stored {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "null") as Partial<Stored> | null;
     if (v && typeof v.size === "number" && v.size >= 20 && v.size <= 70) return { open: v.open !== false, size: v.size };
   } catch {
     /* storage unavailable */
   }
-  return { open: true, size: 36 };
+  return { open: true, size };
 }
 
-export function useSide(page: RefObject<HTMLElement | null>): Side {
-  const [s, set] = useState(read);
+export function useSide(page: RefObject<HTMLElement | null>, key = "isoline.story.side", first = 36): Side {
+  const [s, set] = useState(() => read(key, first));
   const [below, setBelow] = useState(false);
   useLayoutEffect(() => {
     const el = page.current;
@@ -47,26 +47,26 @@ export function useSide(page: RefObject<HTMLElement | null>): Side {
     set((old) => {
       const next = { ...old, ...patch };
       try {
-        localStorage.setItem(KEY, JSON.stringify(next));
+        localStorage.setItem(key, JSON.stringify(next));
       } catch {
         /* storage unavailable */
       }
       return next;
     });
-  }, []);
+  }, [key]);
   const show = useCallback(() => put({ open: true }), [put]);
   const hide = useCallback(() => put({ open: false }), [put]);
   const setSize = useCallback((pct: number) => put({ size: Math.min(70, Math.max(20, pct)) }), [put]);
   return useMemo(() => ({ open: s.open, below, size: s.size, style: { ["--side-size" as string]: `${s.size}%` }, show, hide, setSize }), [s, below, show, hide, setSize]);
 }
 
-export function SideSplit({ side }: { side: Side }) {
+export function SideSplit({ side, label = "Resize the details", canHide }: { side: Side; label?: string; canHide?: boolean }) {
   return (
     <div
       className="splitter st-split"
       role="separator"
       aria-orientation={side.below ? "horizontal" : "vertical"}
-      aria-label="Resize the code pane"
+      aria-label={label}
       aria-valuenow={Math.round(side.size)}
       tabIndex={0}
       onPointerDown={(e) => {
@@ -92,9 +92,11 @@ export function SideSplit({ side }: { side: Side }) {
         side.setSize(side.size + d);
       }}
     >
-      <button type="button" className="st-hide" aria-label="Hide the code pane" title="Hide the code pane" onPointerDown={(e) => e.stopPropagation()} onClick={side.hide}>
-        ×
-      </button>
+      {canHide && (
+        <button type="button" className="st-hide" aria-label="Hide the details" title="Hide the details" onPointerDown={(e) => e.stopPropagation()} onClick={side.hide}>
+          <Icon name="forward" size={12} />
+        </button>
+      )}
     </div>
   );
 }

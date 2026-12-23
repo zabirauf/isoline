@@ -1,6 +1,7 @@
 // Changed files, grouped by module, each with its added, deleted and modified symbols and import
 // changes. Renders the first rows only and grows on request, so a thousand-file comparison stays
 // quick.
+import { Icon } from "../components/Icon";
 import { memo, useMemo, useState } from "react";
 import type { ChangeKind } from "../ipc/bindings/ChangeKind";
 import type { FileChange } from "../ipc/bindings/FileChange";
@@ -182,11 +183,11 @@ export function FileList({ files, selected, module, onSelect, onReveal, onOpenFi
   return (
     <section className="cmp-files" aria-label="Changed files">
       <div className="cmp-files-h">
-        <div className="display-heading">Files</div>
+        <div className="panel-h">Files</div>
         <span className="caption">{shown.length === files.length ? plural(files.length, "file") : `${fmtInt(shown.length)} of ${plural(files.length, "file")}`}</span>
         {module && (
-          <button type="button" className="iso-chip cmp-modfilter" onClick={onClearModule} title="Show every module">
-            {module.name} ×
+          <button type="button" className="iso-chip cmp-modfilter" onClick={onClearModule} title="Show every folder group">
+            {module.name} <Icon name="close" size={12} />
           </button>
         )}
         <input className="search cmp-filter" type="search" placeholder="Filter files and symbols" aria-label="Filter files and symbols" value={q} onChange={(e) => setQ(e.target.value)} />

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ScopeBox } from "../ipc/bindings/ScopeBox";
 import type { ScopeLink } from "../ipc/bindings/ScopeLink";
 import type { EntryPoint } from "../ipc/bindings/EntryPoint";
-import { boxHolding, boxLine, docSource, fitNames, fmtCompact, kindNoun, layoutScope, linkKind, linkWeight, looksLikeFile, neighbour, orderRows, relationsOf, relativeTo, routeLinks, mainLinks, startLists, startText, wrapRow, type MapLayout } from "./scopeMap";
+import { boxHolding, boxLine, docSource, fitNames, fmtCompact, kindNoun, layoutScope, lowered, linkKind, linkWeight, looksLikeFile, neighbour, orderRows, relationsOf, relativeTo, routeLinks, mainLinks, startLists, startText, wrapRow, type MapLayout } from "./scopeMap";
 
 const b = (id: string, row: number) => ({ id, row });
 const l = (from: string, to: string, imports = 1, upward = false): ScopeLink => ({ from, to, imports, calls: 0, other: [], upward });
@@ -42,12 +42,21 @@ describe("layout", () => {
     expect(s).toMatchObject({ density: "small", height: 450 });
     for (const r of s.rects.values()) expect(r.y + r.h).toBeLessThanOrEqual(450);
   });
+  it("lowers a short drawing a little, and leaves a full one alone", () => {
+    const l = layoutScope(chain, down, 800, 800);
+    const low = lowered(l, l.height + 200);
+    const id = l.lines[0][0];
+    expect(low.rects.get(id)!.y - l.rects.get(id)!.y).toBe(60);
+    expect(low.height).toBe(l.height + 60);
+    expect(lowered(l, l.height)).toBe(l);
+  });
+
   it("keeps the descriptions while rows can stand closer", () => {
     // Six rows of the usual boxes need 576: at 540 the rows move together before the text goes.
     const m = layoutScope(chain, down, 800, 540);
     expect(m).toMatchObject({ density: "medium", height: 540 });
     const [a, c] = [m.rects.get("r0")!, m.rects.get("r1")!];
-    expect(c.y - (a.y + a.h)).toBeGreaterThanOrEqual(30);
+    expect(c.y - (a.y + a.h)).toBeGreaterThanOrEqual(28);
     expect(layoutScope(chain, down, 800, 500).density).toBe("small");
   });
   it("never asks for a scroll bar when the boxes fit", () => {

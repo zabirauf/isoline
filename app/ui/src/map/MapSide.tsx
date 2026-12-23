@@ -1,5 +1,5 @@
-// The panel beside the map. One place, three states: where to start, the selected part, or the
-// lines behind one link.
+// The panel beside the map: the folder on screen and where to start in it, or the details of one
+// part, or the lines behind one link.
 import { useEffect, useMemo, useState } from "react";
 import type { EntryPoint } from "../ipc/bindings/EntryPoint";
 import type { LinkEvidence } from "../ipc/bindings/LinkEvidence";
@@ -8,39 +8,44 @@ import type { ScopeLink } from "../ipc/bindings/ScopeLink";
 import type { ScopeRest } from "../ipc/bindings/ScopeRest";
 import type { ScopeView } from "../ipc/bindings/ScopeView";
 import { api } from "../ipc/api";
-import { FilePath } from "../components/ui";
-import { basename, fmtInt, plural, pluralNoun } from "../lib/format";
+import { AiMark, FilePath, RichText } from "../components/ui";
+import { Icon } from "../components/Icon";
+import type { AiSays } from "../lib/aiTexts";
+import type { AiScope } from "../ipc/bindings/AiScope";
+import type { AiStatus } from "../ipc/bindings/AiStatus";
+import type { Architecture } from "../ipc/bindings/Architecture";
+import type { RepoSummary } from "../ipc/bindings/RepoSummary";
+import { basename, fmtInt, num, plural, pluralNoun } from "../lib/format";
 import { docSource, fmtCompact, kindNoun, linkKind, linkWeight, looksLikeFile, relationsOf, relativeTo, startLists, startText } from "../lib/scopeMap";
 import type { LinkRef } from "./ScopeMap";
 
 type OpenFile = (path: string, opts?: { line?: number | null; symbol?: string | null }) => void;
 
-const START_SHORT = 6;
+const START_SHORT = 5;
 const LINK_SHORT = 7;
 const FILES_SHORT = 12;
 const MEMBERS_SHORT = 12;
 
-type OpenStory = (path: string, unit: string) => void;
+type OpenFlow = (path: string, unit: string) => void;
 
-function StartList({ list, onOpenStory, onOpenFile }: { list: EntryPoint[]; onOpenStory: OpenStory; onOpenFile: OpenFile }) {
+/** Functions to follow from. The whole row starts the flow; the file is the second way. */
+export function StartList({ list, onOpenFlow, onOpenFile }: { list: EntryPoint[]; onOpenFlow: OpenFlow; onOpenFile: OpenFile }) {
   return (
     <ul className="starts">
       {list.map((e) => {
         const kind = startText(e);
         return (
           <li key={e.symbol}>
-            <button type="button" className="start-main" onClick={() => onOpenStory(e.path, e.unit)}>
+            <button type="button" className="start-main" title="See what happens when it runs" onClick={() => onOpenFlow(e.path, e.unit)}>
+              <span className="go">
+                <Icon name="play" size={14} />
+              </span>
               <code>{e.unit}</code>
               <span className="why">{e.doc ?? `${kind}.`}</span>
             </button>
-            <div className="caption start-meta">
-              {[e.doc ? kind : null, e.reach > 1 ? `reaches ${plural(e.reach, "folder")}` : null].filter(Boolean).map((x) => (
-                <span key={x}>{x}</span>
-              ))}
-              <button type="button" className="filelink" title={`Open ${e.path}`} onClick={() => onOpenFile(e.path, { line: e.line, symbol: e.unit })}>
-                {basename(e.path)}:{e.line}
-              </button>
-            </div>
+            <button type="button" className="start-file" title={`Open ${e.path}`} onClick={() => onOpenFile(e.path, { line: e.line, symbol: e.unit })}>
+              <bdi>{e.path}</bdi>
+            </button>
           </li>
         );
       })}
@@ -48,19 +53,80 @@ function StartList({ list, onOpenStory, onOpenFile }: { list: EntryPoint[]; onOp
   );
 }
 
+/** A model's words, always with the mark. */
+function Written({ says, clamp }: { says: AiSays; clamp?: boolean }) {
+  return (
+    <p className={clamp ? "clamp5" : undefined}>
+      <AiMark model={says.model} />
+      <RichText text={says.text} />
+    </p>
+  );
+}
+
 /**
- * Where to start reading. Two lists that are never mixed: places where something starts (a
- * program, a command, a handler), and, where a folder has few of those, the functions that code
- * outside it calls most. The second is a way in, not a start, and its heading says so.
+ * The folder on screen: what it is, then where to start reading. Two lists that are never mixed:
+ * places where something starts (a program, a command, a handler), and the functions that code
+ * outside calls most. The second is a way in, not a start, and its heading says so.
  */
-export function StartHere({ entries, failed, busy, here, onOpenStory, onOpenFile }: { entries: EntryPoint[] | null; failed: boolean; busy: boolean; here: string | null; onOpenStory: OpenStory; onOpenFile: OpenFile }) {
+export function PlacePanel(p: {
+  repo: RepoSummary;
+  view: ScopeView | null;
+  root: boolean;
+  name: string;
+  says: AiSays | null;
+  arch: Architecture | null;
+  ai: AiStatus | null;
+  aiBusy: boolean;
+  modules: number;
+  entries: EntryPoint[] | null;
+  failed: boolean;
+  busy: boolean;
+  onAskAi(scope?: AiScope): void;
+  onAbout(): void;
+  onFlows(): void;
+  onOpenFlow: OpenFlow;
+  onOpenFile: OpenFile;
+}) {
+  const { view, root, repo, entries } = p;
   const [all, setAll] = useState(false);
   const { starts, used } = useMemo(() => startLists(entries ?? []), [entries]);
   const shown = all ? starts : starts.slice(0, START_SHORT);
-  const where = here ? "this folder" : "this repo";
+  const from = docSource(view?.docFrom ?? null);
+  const total = view?.boxes.reduce((s, b) => ({ files: s.files + b.files, lines: s.lines + b.lines }), { files: view.restFiles, lines: view.restLines });
+  const facts = root ? [plural(repo.files, "file"), `${fmtCompact(num(repo.lines))} lines`, repo.languages[0] ? `mostly ${repo.languages[0].label}` : null] : total ? [plural(total.files, "code file"), `${fmtCompact(total.lines)} lines`] : [];
+  const left = view ? [view.testFiles ? plural(view.testFiles, "test file") : null, view.otherFiles ? plural(view.otherFiles, "other file") : null].filter(Boolean) : [];
   return (
-    <section className="mside-sec" aria-labelledby="start-h">
-      <h2 id="start-h">Start here</h2>
+    <section className="side-sec" aria-labelledby="place-h">
+      <header className="side-top">
+        <h2 id="place-h">{p.name}</h2>
+        {view?.doc && (
+          <p>
+            {view.doc}{" "}
+            {from && view.docFrom && (
+              <button type="button" className="link-quiet src" title={`Open ${view.docFrom}`} onClick={() => p.onOpenFile(view.docFrom!)}>
+                {from.replace(/^the /, "The ")}
+              </button>
+            )}
+          </p>
+        )}
+        {root && p.arch ? <Written says={{ text: p.arch.overview, model: p.arch.model }} clamp /> : p.says && <Written says={p.says} />}
+        <p className="caption">
+          {facts.filter(Boolean).join(", ")}
+          {left.length > 0 && !p.busy && `. ${left.join(" and ")} not on the map.`}
+        </p>
+        {root && p.arch && (
+          <button type="button" className="link-quiet accentish" onClick={p.onAbout}>
+            Read the whole overview
+          </button>
+        )}
+        {root && !p.arch && !p.busy && p.modules > 0 && (
+          <button type="button" className="ai-offer" disabled={p.aiBusy} onClick={() => p.onAskAi("architecture")}>
+            <Icon name="spark" size={14} />
+            <span>{p.aiBusy ? "AI is writing…" : p.ai?.signedIn && p.ai.enabledForRepo ? "Have AI write an overview and describe the folders. You see the cost first." : "Have AI describe this repo…"}</span>
+          </button>
+        )}
+      </header>
+      <h3>Start here</h3>
       {!entries ? (
         <div className="sk-lines" aria-hidden="true">
           {[0, 1, 2, 3].map((i) => (
@@ -68,26 +134,35 @@ export function StartHere({ entries, failed, busy, here, onOpenStory, onOpenFile
           ))}
         </div>
       ) : starts.length === 0 ? (
-        <p className="caption">{failed ? "Could not look for entry points here." : busy ? "Entry points appear when indexing ends." : `No program, command or handler starts in ${where}.`}</p>
+        <p className="caption">{p.failed ? "Could not look for starting points here." : p.busy ? "Starting points appear when everything is read." : `No program, command or handler starts in ${root ? "this repo" : "this folder"}.`}</p>
       ) : (
         <>
-          <p className="caption">Follow what happens when one of these runs.</p>
-          <StartList list={shown} onOpenStory={onOpenStory} onOpenFile={onOpenFile} />
+          <p className="caption">Something starts at these. Click one to follow what happens.</p>
+          <StartList list={shown} onOpenFlow={p.onOpenFlow} onOpenFile={p.onOpenFile} />
           {starts.length > START_SHORT && (
-            <button type="button" className="link-quiet" aria-expanded={all} onClick={() => setAll(!all)}>
-              {all ? "Show fewer" : `Show ${starts.length - START_SHORT} more`}
+            <button type="button" className="link-quiet accentish" aria-expanded={all} onClick={() => (root ? p.onFlows() : setAll(!all))}>
+              {root ? "All starting points" : all ? "Show fewer" : `Show ${starts.length - START_SHORT} more`}
             </button>
           )}
         </>
       )}
       {used.length > 0 && (
         <>
-          <h3 id="used-h">{here ? "Most used from outside this folder" : "Most used between the parts"}</h3>
-          <p className="caption">Not places where something starts: public functions that {here ? "code outside this folder calls" : "the other parts call"} most.</p>
-          <StartList list={used} onOpenStory={onOpenStory} onOpenFile={onOpenFile} />
+          <h3>{root ? "Most used between the parts" : "Most used from outside"}</h3>
+          <p className="caption">Functions that {root ? "the other parts call" : "code outside this folder calls"} most.</p>
+          <StartList list={used.slice(0, START_SHORT)} onOpenFlow={p.onOpenFlow} onOpenFile={p.onOpenFile} />
         </>
       )}
     </section>
+  );
+}
+
+/** Back to what the panel showed before. */
+function PanelBack({ to, onBack }: { to: string; onBack(): void }) {
+  return (
+    <button type="button" className="panel-back" title="Esc" onClick={onBack}>
+      <Icon name="back" size={14} /> {to}
+    </button>
   );
 }
 
@@ -167,7 +242,7 @@ function Undrawn({ view, id, onSelect }: { view: ScopeView; id: string; onSelect
   );
 }
 
-export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenPath, onLink, onPicking, onOpenFile, onOpenStory, onSelect, onUnpin }: { view: ScopeView; box: ScopeBox; picking: boolean; pinned: boolean; onClose(): void; onOpen(b: ScopeBox): void; onOpenPath(path: string): void; onLink(l: LinkRef): void; onPicking(on: boolean): void; onOpenFile: OpenFile; onOpenStory(path: string, unit: string): void; onSelect(id: string): void; onUnpin(id: string): void }) {
+export function PartPanel({ view, here, box, says, picking, pinned, onClose, onOpen, onOpenPath, onLink, onPicking, onOpenFile, onOpenFlow, onSelect, onUnpin }: { view: ScopeView; here: string; box: ScopeBox; says: AiSays | null; picking: boolean; pinned: boolean; onClose(): void; onOpen(b: ScopeBox): void; onOpenPath(path: string): void; onLink(l: LinkRef): void; onPicking(on: boolean): void; onOpenFile: OpenFile; onOpenFlow: OpenFlow; onSelect(id: string): void; onUnpin(id: string): void }) {
   const rel = useMemo(() => relationsOf(box.id, view.links), [box, view]);
   const names = useMemo(() => new Map(view.boxes.map((b) => [b.id, b.name])), [view]);
   const other = (id: string) => names.get(id) ?? id;
@@ -175,13 +250,9 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
   const from = docSource(box.docFrom);
   const flows = flowText(box.flows, view.flows);
   return (
-    <section className="mside-sec" aria-label={box.name}>
-      <div className="part-h">
-        <h2 className={file ? "mono" : ""}>{box.name}</h2>
-        <button type="button" className="x" aria-label="Close" title="Close (Esc)" onClick={onClose}>
-          ×
-        </button>
-      </div>
+    <section className="side-sec" aria-label={box.name}>
+      <PanelBack to={here} onBack={onClose} />
+      <h2 className={file ? "mono" : ""}>{box.name}</h2>
       <p className="caption part-p">
         <FilePath path={box.id} />
       </p>
@@ -198,8 +269,9 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
           )}
         </p>
       ) : (
-        !file && box.parts.length > 0 && <p className="caption">Its authors wrote no description. It holds {box.parts.join(", ")}.</p>
+        !says && !file && box.parts.length > 0 && <p>It holds {box.parts.join(", ")}.</p>
       )}
+      {says && <Written says={says} />}
       <p className="caption">
         {file ? "" : `${plural(box.files, "file")} · `}
         {fmtInt(box.lines)} lines · {box.testFiles ? plural(box.testFiles, "test file") : "no tests found"}
@@ -212,7 +284,7 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
       )}
       <div className="row-btns">
         <button type="button" className="iso-btn primary" onClick={() => onOpen(box)}>
-          {file ? "Open file" : box.children ? `Open · ${plural(box.children, "part")}` : "Open"}
+          {file ? "Open the file" : box.children ? `Go in, ${plural(box.children, "part")}` : "Go in"}
         </button>
         {pinned && (
           <button type="button" className="iso-btn" onClick={() => onUnpin(box.id)} title="It is drawn because you asked for it">
@@ -221,7 +293,7 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
         )}
         {box.kind !== "group" && view.boxes.length > 1 && (
           <button type="button" className="iso-btn" aria-pressed={picking} onClick={() => onPicking(!picking)}>
-            {picking ? "Cancel" : "Find a path to…"}
+            {picking ? "Cancel" : "How does it reach…"}
           </button>
         )}
       </div>
@@ -240,8 +312,8 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
                   {s.name}
                 </button>
                 {(s.kind === "function" || s.kind === "method") && (
-                  <button type="button" className="link-quiet" onClick={() => onOpenStory(s.path, s.name)} aria-label={`See the story of ${s.name}`}>
-                    Story
+                  <button type="button" className="link-quiet" onClick={() => onOpenFlow(s.path, s.name)} title="See what happens when it runs" aria-label={`See what happens when ${s.name} runs`}>
+                    Flow
                   </button>
                 )}
                 <span className="caption" title={`Used in ${plural(s.usedBy, "place")} outside this part`}>
@@ -265,7 +337,7 @@ export function PartPanel({ view, box, picking, pinned, onClose, onOpen, onOpenP
 }
 
 /** A part that the map names but does not draw: what it is, and the way to get it drawn. */
-export function RestPanel({ view, part, onClose, onOpen, onPin, onLink }: { view: ScopeView; part: ScopeRest; onClose(): void; onOpen(p: ScopeRest): void; onPin(id: string): void; onLink(l: LinkRef): void }) {
+export function RestPanel({ view, here, part, says, onClose, onOpen, onPin, onLink }: { view: ScopeView; here: string; part: ScopeRest; says: AiSays | null; onClose(): void; onOpen(p: ScopeRest): void; onPin(id: string): void; onLink(l: LinkRef): void }) {
   const names = useMemo(() => new Map(view.boxes.map((b) => [b.id, b.name])), [view]);
   const other = (id: string) => names.get(id) ?? id;
   const uses = view.restLinks.filter((l) => l.from === part.id && names.has(l.to));
@@ -273,13 +345,9 @@ export function RestPanel({ view, part, onClose, onOpen, onPin, onLink }: { view
   const file = part.kind === "file";
   const flows = flowText(part.flows, view.flows);
   return (
-    <section className="mside-sec" aria-label={part.name}>
-      <div className="part-h">
-        <h2 className={file ? "mono" : ""}>{part.name}</h2>
-        <button type="button" className="x" aria-label="Close" title="Close (Esc)" onClick={onClose}>
-          ×
-        </button>
-      </div>
+    <section className="side-sec" aria-label={part.name}>
+      <PanelBack to={here} onBack={onClose} />
+      <h2 className={file ? "mono" : ""}>{part.name}</h2>
       <p className="caption part-p">
         <FilePath path={part.id} />
       </p>
@@ -287,13 +355,14 @@ export function RestPanel({ view, part, onClose, onOpen, onPin, onLink }: { view
         {file ? "" : `${plural(part.files, "file")} · `}
         {fmtInt(part.lines)} lines
       </p>
-      <p className="caption">Not drawn: the boxes went to the parts that are larger, that more of the folder works with, or that more of what runs passes through. {flows}</p>
+      {says && <Written says={says} />}
+      <p className="caption">It has no box because larger or more used parts took the room. {flows}</p>
       <div className="row-btns">
-        <button type="button" className="iso-btn primary" onClick={() => onPin(part.id)}>
-          Draw it on the map
+        <button type="button" className="iso-btn primary" onClick={() => onOpen(part)}>
+          {file ? "Open the file" : "Go in"}
         </button>
-        <button type="button" className="iso-btn" onClick={() => onOpen(part)}>
-          {file ? "Open file" : "Open"}
+        <button type="button" className="iso-btn" onClick={() => onPin(part.id)}>
+          Put it on the map
         </button>
       </div>
       <LinkList title="Uses" links={uses} end="to" other={other} none="None of the parts drawn." onLink={onLink} />
@@ -364,7 +433,7 @@ function useLines(list: LinkEvidence[] | null): Map<string, string> {
   return lines;
 }
 
-export function EvidencePanel({ view, link, backTo, onBack, onLink, onOpenFile }: { view: ScopeView; link: LinkRef; backTo: string | null; onBack(): void; onLink(l: LinkRef): void; onOpenFile: OpenFile }) {
+export function EvidencePanel({ view, link, backTo, onBack, onLink, onOpenFile }: { view: ScopeView; link: LinkRef; backTo: string; onBack(): void; onLink(l: LinkRef): void; onOpenFile: OpenFile }) {
   const [raw, setList] = useState<LinkEvidence[] | null>(null);
   const list = useMemo(() => raw && byPlace(raw), [raw]);
   const [error, setError] = useState<string | null>(null);
@@ -395,10 +464,8 @@ export function EvidencePanel({ view, link, backTo, onBack, onLink, onOpenFile }
   const kind = l ? linkKind(l) : null;
   const shown = all ? files : files.slice(0, FILES_SHORT);
   return (
-    <section className="mside-sec evid" aria-label="What this link is made of">
-      <button type="button" className="link-quiet" onClick={onBack}>
-        ‹ {backTo ?? "Start here"}
-      </button>
+    <section className="side-sec evid" aria-label="What this link is made of">
+      <PanelBack to={backTo} onBack={onBack} />
       <h2>
         {name(link.from)} <em>{kind ? "reaches" : "uses"}</em> {name(link.to)}
       </h2>

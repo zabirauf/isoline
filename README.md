@@ -58,6 +58,8 @@ GitHub Copilot sign-in, and never before the user turns AI on for a repo.
   color. The groups are under the repo's name, *About this repo*; selecting one there cuts the file
   tree down to its files. The map puts each import cycle in one column and keeps panning to a bitmap move, so a
   100k-file repo with tens of thousands of module links stays smooth.
+- **Find a pull request** of a repo on GitHub from the main search (a title, author, branch, `#12` or a
+  link), or among all of them, merged and closed too, in Changes. It needs the GitHub CLI (`gh`), signed in.
 - **Any two sides** in Changes: any two revisions, the working tree, or a GitHub pull request,
   in the map's terms (*Impact*): the change by folder group, links between them and packages that appear or go
   (packages new to the repo are marked), deleted or re-signatured functions that unchanged

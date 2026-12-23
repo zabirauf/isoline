@@ -70,14 +70,15 @@ export interface MockGit {
   refs(): GitRefs;
   switchTo(name: string, create: boolean): GitStatus;
   fetch(): GitStatus;
-  prs(): PullRequests;
+  prs(query: string, state: string): PullRequests;
   compare(base: string, head: string, threeDot: boolean, pr: number | undefined, sourceOf: (path: string) => string | null): Comparison;
   compareFile(base: string, head: string, path: string, oldPath: string | undefined, sourceOf: (path: string) => string | null): FileDiffText;
 }
 
 const PRS: PullRequest[] = [
-  { number: 482, title: "Retry transient harness failures", author: "devpatel", headRef: "fix/harness-retry", baseRef: "main", draft: false, url: "https://github.com/example/openclaw/pull/482", updated: NOW - 2 * H, additions: 61, deletions: 38, changedFiles: 5 },
-  { number: 479, title: "Config snapshot options", author: "devpatel", headRef: "config-snapshot-opts", baseRef: "main", draft: true, url: "https://github.com/example/openclaw/pull/479", updated: NOW - 3 * D, additions: 6, deletions: 2, changedFiles: 1 },
+  { number: 482, title: "Retry transient harness failures", author: "devpatel", headRef: "fix/harness-retry", baseRef: "main", draft: false, state: "open", url: "https://github.com/example/openclaw/pull/482", updated: NOW - 2 * H, additions: 61, deletions: 38, changedFiles: 5 },
+  { number: 479, title: "Config snapshot options", author: "devpatel", headRef: "config-snapshot-opts", baseRef: "main", draft: true, state: "open", url: "https://github.com/example/openclaw/pull/479", updated: NOW - 3 * D, additions: 6, deletions: 2, changedFiles: 1 },
+  { number: 471, title: "Harness lifecycle hooks", author: "mokafor", headRef: "harness-hooks", baseRef: "main", draft: false, state: "merged", url: "https://github.com/example/openclaw/pull/471", updated: NOW - 9 * D, additions: 140, deletions: 22, changedFiles: 7 },
 ];
 
 export function createMockGit(): MockGit {
@@ -123,7 +124,11 @@ export function createMockGit(): MockGit {
       behind = 3;
       return status();
     },
-    prs: () => ({ available: true, message: null, items: PRS }),
+    prs: (query, state) => {
+      const n = /(?:^#?|\/pull\/)(\d+)/.exec(query)?.[1];
+      const q = query.toLowerCase();
+      return { available: true, message: null, items: PRS.filter((p) => (n ? p.number === +n : (state === "all" || p.state === state) && `${p.title} ${p.author} ${p.headRef}`.toLowerCase().includes(q))) };
+    },
     compare: (base, head, threeDot, pr, sourceOf) => comparison(base, head, threeDot, pr, current, sourceOf),
     compareFile: (_base, _head, path, oldPath, sourceOf) => fileText(path, oldPath ?? null, sourceOf),
   };

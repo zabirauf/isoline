@@ -216,7 +216,7 @@ fn a_folder_outside_git() {
     let data = tempfile::tempdir().unwrap();
     let eng = Engine::open_with_data(src.path(), data.path()).unwrap();
     assert!(!eng.git_status().unwrap().is_repo);
-    assert!(!eng.git_prs().available);
+    assert!(!eng.git_prs("", "open").available);
     assert!(eng.compare("HEAD", "worktree", true, None).is_err());
 }
 

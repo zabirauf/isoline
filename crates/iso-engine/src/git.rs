@@ -76,9 +76,9 @@ impl Engine {
         self.git_or_err()?.refs()
     }
 
-    pub fn git_prs(&self) -> PullRequests {
+    pub fn git_prs(&self, query: &str, state: &str) -> PullRequests {
         match self.git_repo() {
-            Some(r) => r.pull_requests(),
+            Some(r) => r.pull_requests(query, state),
             None => PullRequests {
                 available: false,
                 message: Some("This folder is not in a git repository.".into()),

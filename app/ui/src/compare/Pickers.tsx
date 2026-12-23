@@ -1,14 +1,13 @@
-// The compare view's pickers: one revision (branch, tag, commit, or the working tree), and a pull
-// request from GitHub through `gh`.
-import { useCallback, useRef, useState } from "react";
+// The pickers of Changes: one revision (branch, tag, commit, or the working tree), and a pull
+// request.
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { GitRefs } from "../ipc/bindings/GitRefs";
-import type { PullRequest } from "../ipc/bindings/PullRequest";
-import type { PullRequests } from "../ipc/bindings/PullRequests";
-import { api } from "../ipc/api";
-import { fmtAgo, fmtInt } from "../lib/format";
+import { fmtAgo } from "../lib/format";
 import { refLabel, WORKTREE } from "../lib/refs";
 import { Icon } from "../components/Icon";
 import { PickList, useDismiss, type PickItem } from "../components/PickList";
+import type { PrRef } from "../lib/prs";
+import { PrFinder } from "./PrFinder";
 
 export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: "from" | "in"; value: string | null; refs: GitRefs | null; onPick(spec: string): void; allowWorktree: boolean }) {
   const [open, setOpen] = useState(false);
@@ -59,41 +58,23 @@ export function RefPicker({ role, value, refs, onPick, allowWorktree }: { role: 
   );
 }
 
-export function PrPicker({ value, onPick, github }: { value: PullRequest | null; onPick(pr: PullRequest): void; github: boolean }) {
+/** Asks for the finder with these words in it. */
+export interface PrAsk {
+  q: string;
+  nonce: number;
+}
+
+export function PrPicker({ value, ask, onPick, github }: { value: number | null; ask: PrAsk | null; onPick(pr: PrRef): void; github: boolean }) {
   const [open, setOpen] = useState(false);
-  const [prs, setPrs] = useState<PullRequests | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [seed, setSeed] = useState("");
   const box = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, close, box);
-  const load = () => {
-    setError(null);
-    void api
-      .gitPrs()
-      .then(setPrs)
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
-  };
-  const items: PickItem[] = (prs?.items ?? []).map((p) => ({
-    key: String(p.number),
-    section: "Open pull requests",
-    label: (
-      <>
-        <span className="pr-num">#{p.number}</span> {p.title}
-        {p.draft && <span className="tag">draft</span>}
-      </>
-    ),
-    text: `#${p.number} ${p.number} ${p.title} ${p.author} ${p.headRef}`,
-    current: value?.number === p.number,
-    caption: (
-      <>
-        {p.author} · <code>{p.headRef}</code> → <code>{p.baseRef}</code> · <span className="c-add">+{fmtInt(p.additions)}</span> <span className="c-del">−{fmtInt(p.deletions)}</span> · {fmtAgo(p.updated)}
-      </>
-    ),
-    onPick: () => {
-      setOpen(false);
-      onPick(p);
-    },
-  }));
+  useEffect(() => {
+    if (!ask) return;
+    setSeed(ask.q);
+    setOpen(true);
+  }, [ask?.nonce]);
   return (
     <div className="menu pr-picker" ref={box}>
       <button
@@ -101,23 +82,27 @@ export function PrPicker({ value, onPick, github }: { value: PullRequest | null;
         className="iso-btn menu-btn"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={github ? undefined : "No GitHub remote: pull requests need a github.com remote and the GitHub CLI (gh)."}
+        title={github ? "Search this repo's pull requests on GitHub" : "No GitHub remote: pull requests need a github.com remote and the GitHub CLI (gh)."}
         onClick={() => {
-          if (!open) load();
+          setSeed("");
           setOpen(!open);
         }}
       >
-        Pull requests
-        <Icon name="down" size={12} />
+        <Icon name="search" size={14} />
+        Find a pull request
       </button>
       {open && (
-        <div className="popover branch-pop pr-pop menu-right" role="dialog" aria-label="Pull requests">
-          {error && <pre className="git-err">{error}</pre>}
-          {prs && !prs.available ? (
-            <p className="caption">{prs.message ?? "Pull requests need the GitHub CLI (gh), signed in."}</p>
-          ) : (
-            <PickList items={items} placeholder="Number, title, author or branch" ariaLabel="Pull requests" loading={!prs && !error} empty="No open pull requests." />
-          )}
+        <div className="popover branch-pop pr-pop menu-right" role="dialog" aria-label="Find a pull request">
+          <PrFinder
+            key={ask?.nonce ?? 0}
+            seed={seed}
+            focus
+            current={value}
+            onPick={(p) => {
+              setOpen(false);
+              onPick(p);
+            }}
+          />
         </div>
       )}
     </div>

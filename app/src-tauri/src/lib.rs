@@ -283,9 +283,13 @@ async fn git_fetch(state: State<'_, AppState>) -> CmdResult<GitStatus> {
 }
 
 #[tauri::command]
-async fn git_prs(state: State<'_, AppState>) -> CmdResult<PullRequests> {
+async fn git_prs(
+    state: State<'_, AppState>,
+    query: String,
+    pr_state: String,
+) -> CmdResult<PullRequests> {
     let e = engine(&state)?;
-    blocking(move || Ok(e.git_prs())).await
+    blocking(move || Ok(e.git_prs(&query, &pr_state))).await
 }
 
 #[tauri::command]

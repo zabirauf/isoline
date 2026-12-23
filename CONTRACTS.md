@@ -178,7 +178,7 @@ Payload types are in `crates/iso-core/src/ipc.rs`; TypeScript bindings are gener
 | `git_refs` | | `GitRefs` | |
 | `git_switch` | `name`, `create` | `GitStatus`; reindexes the files that differ | `git_changed`, `files_changed`, `tree_changed`, `index_done` |
 | `git_fetch` | | `GitStatus` | `git_changed` |
-| `git_prs` | | `PullRequests` (`available: false` and a `message` without `gh`) | |
+| `git_prs` | `query`, `prState` (`open`, `closed`, `merged` or `all`) | `PullRequests` (`available: false` and a `message` without `gh`). `query` is a GitHub search, or a number or link, which finds that one in any state | |
 | `compare` | `base`, `head`, `threeDot`, `pr?` | `Comparison` | `packages`: packages that changed files start or stop importing, with how many unchanged files import them. |
 | `compare_file` | `base`, `head`, `path`, `oldPath?` | `FileDiffText` | |
 | `get_scope` | `path` ("" for the repo), `show?` (part ids) | `ScopeView` | One folder as boxes in rows, users on top, with the links between them. Chains of single folders are skipped, so `ScopeView.path` can be deeper than `path`. With more parts than fit, boxes go to the highest scoring (size, place between the other parts, share of what runs from the entry points); a file where a program starts and anything in `show` always get one. The others are in `rest` (at most 40 names, most important first) with totals, and `rest_links`. `ScopeBox.doc_from` names the file a description came from. |

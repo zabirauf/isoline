@@ -407,7 +407,7 @@ export function createMockBackend(): Backend {
       emit("git_changed", s);
       return s;
     },
-    gitPrs: () => delay(() => git.prs()),
+    gitPrs: (query, state) => delay(() => git.prs(query, state)),
     compare: async (base, head, threeDot, pr) => {
       await wait(250);
       return git.compare(base, head, threeDot, pr, sourceOf);

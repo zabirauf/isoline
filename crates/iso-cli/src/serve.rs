@@ -397,7 +397,9 @@ fn dispatch(st: &Arc<State>, cmd: &str, args: &Value) -> Result<Value> {
             serde_json::to_value(engine(st)?.git_switch(&s(args, "name")?, create)?)?
         }
         "git_fetch" => serde_json::to_value(engine(st)?.git_fetch()?)?,
-        "git_prs" => serde_json::to_value(engine(st)?.git_prs())?,
+        "git_prs" => {
+            serde_json::to_value(engine(st)?.git_prs(&s(args, "query")?, &s(args, "prState")?))?
+        }
         "compare" => {
             let three_dot = arg(args, "threeDot")
                 .and_then(|v| v.as_bool())

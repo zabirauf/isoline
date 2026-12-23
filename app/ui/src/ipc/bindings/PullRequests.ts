@@ -3,6 +3,7 @@ import type { PullRequest } from "./PullRequest";
 
 /**
  * Returned by `git_prs`. `available` is false when `gh` is missing or not signed in;
- * `message` then says what to do.
+ * `message` then says what to do. With it true and no items, `message` can say why a link
+ * or number found nothing.
  */
 export type PullRequests = { available: boolean, message: string | null, items: Array<PullRequest>, };

@@ -2,6 +2,7 @@
 // browser. Each entry keeps the place and how it looked when it was left (selection, scroll,
 // opened steps), so Back and Forward show it as it was and not from the start.
 import type { Diagram } from "../ipc/bindings/Diagram";
+import type { PrRef } from "./prs";
 
 export type Place =
   /** One folder of the map ("" for the root). */
@@ -13,7 +14,8 @@ export type Place =
   | { kind: "flow"; path: string; unit: string; diagram?: Diagram | null }
   /** How one place reaches another. */
   | { kind: "connect"; from: string; to: string }
-  | { kind: "changes" }
+  /** What differs between two revisions, or in a pull request. */
+  | { kind: "changes"; pr?: PrRef | null }
   /** The written overview, folder groups and languages. */
   | { kind: "about" };
 
@@ -44,6 +46,7 @@ export function samePlace(a: Place, b: Place): boolean {
   if (a.kind === "file" && b.kind === "file") return a.path === b.path && (a.symbol ?? null) === (b.symbol ?? null) && (a.line ?? null) === (b.line ?? null);
   if (a.kind === "flow" && b.kind === "flow") return a.path === b.path && a.unit === b.unit && a.diagram?.id === b.diagram?.id;
   if (a.kind === "connect" && b.kind === "connect") return a.from === b.from && a.to === b.to;
+  if (a.kind === "changes" && b.kind === "changes") return a.pr?.number === b.pr?.number;
   return true;
 }
 
@@ -85,7 +88,7 @@ export function describe(p: Place, repo = "the map"): string {
     case "connect":
       return p.from && p.to ? `${lastPart(p.from.replace("#", "/"))} to ${lastPart(p.to.replace("#", "/"))}` : "Connect two places";
     case "changes":
-      return "Changes";
+      return p.pr ? `Pull request #${p.pr.number}` : "Changes";
     case "about":
       return "About this repo";
   }
@@ -139,7 +142,7 @@ export function trail(p: Place, repo: string): Crumb[] {
     case "connect":
       return end([root, flows, { label: "Connect two places", to: null }]);
     case "changes":
-      return end([root, { label: "Changes", to: null }]);
+      return end([root, { label: "Changes", to: { kind: "changes" } }, ...(p.pr ? [{ label: `#${p.pr.number} ${p.pr.title}`.trim(), to: null }] : [])]);
     case "about":
       return end([root, { label: "About this repo", to: null }]);
   }

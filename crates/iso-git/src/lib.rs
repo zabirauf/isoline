@@ -12,7 +12,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iso_core::ipc::{GitBranch, GitCommit, GitRefs, GitStatus, GitTag, PullRequest, PullRequests};
+use iso_core::ipc::{
+    GitBranch, GitCommit, GitRefs, GitStatus, GitTag, PrState, PullRequest, PullRequests,
+};
 
 /// Revision name for uncommitted changes on the head side of a comparison.
 pub const WORKTREE: &str = "worktree";
@@ -619,22 +621,71 @@ impl Repo {
         }
     }
 
-    /// Open pull requests through `gh`, or why they cannot be listed.
-    pub fn pull_requests(&self) -> PullRequests {
+    /// Pull requests through `gh`, newest first, or why they cannot be listed. `query` is a
+    /// GitHub search (words, `author:name`), or a number or link, which finds that one in any
+    /// state. `state` is `open`, `closed`, `merged` or `all`.
+    pub fn pull_requests(&self, query: &str, state: &str) -> PullRequests {
+        let none = |available: bool, message: Option<String>| PullRequests {
+            available,
+            message,
+            items: Vec::new(),
+        };
         let Some(gh) = self.gh() else {
-            return PullRequests {
-                available: false,
-                message: Some(
+            return none(
+                false,
+                Some(
                     "Install the GitHub CLI (gh) and run `gh auth login` to list pull requests."
                         .into(),
                 ),
-                items: Vec::new(),
-            };
+            );
         };
+        let query = query.trim();
+        if let Some((number, repo)) = pr_ref(query) {
+            match self.view_pr(&gh, number, PR_FIELDS) {
+                Ok(v) => {
+                    let pr = pr_from_json(&v);
+                    // A link to another repo's pull request has nothing to do with this one's.
+                    let here = pr_ref(&pr.url).and_then(|r| r.1);
+                    return match (repo, here) {
+                        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => none(
+                            true,
+                            Some(format!("That link is to {a}. This repo is {b}.")),
+                        ),
+                        _ => PullRequests {
+                            available: true,
+                            message: None,
+                            items: vec![pr],
+                        },
+                    };
+                }
+                Err(e) if !is_no_such_pr(&e) => {
+                    return none(false, Some(gh_message(&format!("{e:#}"))));
+                }
+                // A plain number can also be a word of a title.
+                Err(_) if query.bytes().all(|b| b.is_ascii_digit()) => {}
+                Err(_) => {
+                    let link = repo.map_or(String::new(), |r| format!(" The link is to {r}."));
+                    return none(
+                        true,
+                        Some(format!("This repo has no pull request #{number}.{link}")),
+                    );
+                }
+            }
+        }
+        let state = match state {
+            "closed" | "merged" | "all" => state,
+            _ => "open",
+        };
+        // The most relevant few of a search: GitHub counts each one's lines, which takes seconds
+        // for a hundred.
+        let limit = if query.is_empty() { "100" } else { "30" };
         let mut c = command(&gh, &self.dir);
         c.args([
-            "pr", "list", "--state", "open", "--limit", "100", "--json", PR_FIELDS,
+            "pr", "list", "--state", state, "--limit", limit, "--json", PR_FIELDS,
         ]);
+        if !query.is_empty() {
+            c.arg(format!("--search={query}"));
+        }
         match run_cmd(c, Duration::from_secs(30)) {
             Ok(out) => match serde_json::from_slice::<Vec<serde_json::Value>>(&out) {
                 Ok(v) => PullRequests {
@@ -642,18 +693,19 @@ impl Repo {
                     message: None,
                     items: v.iter().map(pr_from_json).collect(),
                 },
-                Err(e) => PullRequests {
-                    available: false,
-                    message: Some(format!("Could not read gh's answer: {e}")),
-                    items: Vec::new(),
-                },
+                Err(e) => none(false, Some(format!("Could not read gh's answer: {e}"))),
             },
-            Err(e) => PullRequests {
-                available: false,
-                message: Some(gh_message(&format!("{e:#}"))),
-                items: Vec::new(),
-            },
+            Err(e) => none(false, Some(gh_message(&format!("{e:#}")))),
         }
+    }
+
+    fn view_pr(&self, gh: &Path, number: u32, fields: &str) -> Result<serde_json::Value> {
+        let mut c = command(gh, &self.dir);
+        c.args(["pr", "view", &number.to_string(), "--json", fields]);
+        Ok(serde_json::from_slice(&run_cmd(
+            c,
+            Duration::from_secs(30),
+        )?)?)
     }
 
     /// A pull request and the commits of its base branch tip and head, fetched from the remote
@@ -662,45 +714,56 @@ impl Repo {
         let gh = self
             .gh()
             .ok_or_else(|| anyhow!("Install the GitHub CLI (gh) to compare pull requests."))?;
-        let mut c = command(&gh, &self.dir);
-        c.args([
-            "pr",
-            "view",
-            &number.to_string(),
-            "--json",
-            &format!("{PR_FIELDS},headRefOid,baseRefOid"),
-        ]);
-        let out = run_cmd(c, Duration::from_secs(30))
-            .map_err(|e| anyhow!(gh_message(&format!("{e:#}"))))?;
-        let v: serde_json::Value = serde_json::from_slice(&out)?;
+        let said = |e: anyhow::Error| anyhow!(gh_message(&format!("{e:#}")));
+        let fields = format!("{PR_FIELDS},headRefOid");
+        let v = match self.view_pr(&gh, number, &format!("{fields},baseRefOid")) {
+            // `gh` before late 2024 does not know the base commit; GitHub's API does.
+            Err(e) if format!("{e:#}").contains("Unknown JSON field") => {
+                let mut v = self.view_pr(&gh, number, &fields).map_err(said)?;
+                let mut c = command(&gh, &self.dir);
+                c.args([
+                    "api",
+                    &format!("repos/{{owner}}/{{repo}}/pulls/{number}"),
+                    "--jq",
+                    ".base.sha",
+                ]);
+                let sha = run_cmd(c, Duration::from_secs(30)).map_err(said)?;
+                v["baseRefOid"] = String::from_utf8_lossy(&sha).trim().into();
+                v
+            }
+            r => r.map_err(said)?,
+        };
         let pr = pr_from_json(&v);
         let head = v["headRefOid"].as_str().unwrap_or_default().to_string();
         let base = v["baseRefOid"].as_str().unwrap_or_default().to_string();
-        if head.is_empty() || !self.has_commit(&head) || base.is_empty() || !self.has_commit(&base)
-        {
-            let remote = self.github_remote().unwrap_or_else(|| "origin".into());
-            self.git_t(
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--quiet",
-                    &remote,
-                    &format!("refs/pull/{number}/head"),
-                    &format!("refs/heads/{}", pr.base_ref),
-                ],
-                Duration::from_secs(120),
-            )
-            .with_context(|| format!("could not fetch pull request #{number} from {remote}"))?;
+        let here = |sha: &str| !sha.is_empty() && self.has_commit(sha);
+        // Only what is missing: the base branch of a merged pull request is often deleted, and
+        // asking for a branch that is gone fails the whole fetch.
+        let (need_head, need_base) = (!here(&head), !here(&base));
+        let mut wanted = Vec::new();
+        if need_head {
+            wanted.push(format!("refs/pull/{number}/head"));
         }
-        let head = if head.is_empty() || !self.has_commit(&head) {
-            self.fetch_head_line(0)?
-        } else {
-            head
+        if need_base {
+            wanted.push(match base.is_empty() {
+                true => format!("refs/heads/{}", pr.base_ref),
+                false => base.clone(),
+            });
+        }
+        if !wanted.is_empty() {
+            let remote = self.github_remote().unwrap_or_else(|| "origin".into());
+            let mut args = vec!["fetch", "--no-tags", "--quiet", &remote];
+            args.extend(wanted.iter().map(String::as_str));
+            self.git_t(&args, Duration::from_secs(120))
+                .with_context(|| format!("could not fetch pull request #{number} from {remote}"))?;
+        }
+        let head = match here(&head) {
+            true => head,
+            false => self.fetch_head_line(0)?,
         };
-        let base = if base.is_empty() || !self.has_commit(&base) {
-            self.fetch_head_line(1)?
-        } else {
-            base
+        let base = match here(&base) {
+            true => base,
+            false => self.fetch_head_line(need_head as usize)?,
         };
         Ok((pr, base, head))
     }
@@ -742,7 +805,7 @@ fn missing_objects(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,url,updatedAt,additions,deletions,changedFiles";
+const PR_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,url,updatedAt,additions,deletions,changedFiles";
 
 fn gh_message(err: &str) -> String {
     let e = err.to_lowercase();
@@ -751,8 +814,32 @@ fn gh_message(err: &str) -> String {
     } else if e.contains("no git remotes") || e.contains("none of the git remotes") {
         "This repo has no GitHub remote, so it has no pull requests to list.".into()
     } else {
-        format!("gh: {}", err.lines().last().unwrap_or(err))
+        format!(
+            "gh: {}",
+            err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err)
+        )
     }
+}
+
+/// The number a reader means by `12`, `#12` or a link to a pull request, and the link's
+/// `owner/repo`.
+fn pr_ref(q: &str) -> Option<(u32, Option<String>)> {
+    if let Some((before, after)) = q.split_once("/pull/") {
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        let mut parts = before.trim_end_matches('/').rsplit('/');
+        let (name, owner) = (parts.next()?, parts.next()?);
+        return Some((digits.parse().ok()?, Some(format!("{owner}/{name}"))));
+    }
+    let digits = q.strip_prefix('#').unwrap_or(q);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, None))
+}
+
+fn is_no_such_pr(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}").to_lowercase();
+    e.contains("could not resolve to a pullrequest") || e.contains("no pull requests found")
 }
 
 fn pr_from_json(v: &serde_json::Value) -> PullRequest {
@@ -768,6 +855,11 @@ fn pr_from_json(v: &serde_json::Value) -> PullRequest {
         head_ref: s("headRefName"),
         base_ref: s("baseRefName"),
         draft: v["isDraft"].as_bool().unwrap_or(false),
+        state: match v["state"].as_str() {
+            Some("MERGED") => PrState::Merged,
+            Some("CLOSED") => PrState::Closed,
+            _ => PrState::Open,
+        },
         url: s("url"),
         updated: parse_iso8601(v["updatedAt"].as_str().unwrap_or_default()).unwrap_or(0),
         additions: n("additions"),
@@ -1104,8 +1196,21 @@ mod tests {
         assert!(format!("{e:#}").contains("does-not-exist"), "{e:#}");
     }
 
+    #[test]
+    fn a_pull_request_is_named_by_number_or_link() {
+        assert_eq!(pr_ref("12"), Some((12, None)));
+        assert_eq!(pr_ref("#12"), Some((12, None)));
+        assert_eq!(
+            pr_ref("https://github.com/o/r/pull/12/files#diff"),
+            Some((12, Some("o/r".into())))
+        );
+        for q in ["", "#", "fix 12", "v12", "https://github.com/o/r/issues/12"] {
+            assert_eq!(pr_ref(q), None, "{q}");
+        }
+    }
+
     /// A pull request whose head is only on the remote: fetched through refs/pull/N/head.
-    /// `gh` is a stand-in script that answers like the real one.
+    /// `gh` is a stand-in script that answers like an older real one, without `baseRefOid`.
     #[cfg(unix)]
     #[test]
     fn pull_request_is_fetched_when_missing() {
@@ -1152,12 +1257,12 @@ mod tests {
         let work = t.path().join("work");
         let gh = t.path().join("gh");
         let json = format!(
-            r#"{{"number":7,"title":"Fix a","author":{{"login":"someone"}},"headRefName":"fix","baseRefName":"main","isDraft":false,"url":"https://github.com/o/r/pull/7","updatedAt":"2026-11-17T10:04:05Z","additions":1,"deletions":1,"changedFiles":1,"headRefOid":"{head}","baseRefOid":"{base}"}}"#
+            r#"{{"number":7,"title":"Fix a","author":{{"login":"someone"}},"headRefName":"fix","baseRefName":"main","isDraft":false,"url":"https://github.com/o/r/pull/7","updatedAt":"2026-11-17T10:04:05Z","additions":1,"deletions":1,"changedFiles":1,"headRefOid":"{head}"}}"#
         );
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\nif [ \"$2\" = list ]; then echo '[{json}]'; else echo '{json}'; fi\n"
+                "#!/bin/sh\ncase \"$*\" in\napi*) echo {base};;\n*baseRefOid*) echo 'Unknown JSON field: \"baseRefOid\"' >&2; exit 1;;\n*' list '*) echo '[{json}]';;\n*) echo '{json}';;\nesac\n"
             ),
         )
         .unwrap();
@@ -1171,9 +1276,15 @@ mod tests {
             !r.has_commit(&head),
             "the PR head is not here before the fetch"
         );
-        let list = r.pull_requests();
+        let list = r.pull_requests("", "open");
         assert!(list.available, "{:?}", list.message);
         assert_eq!(list.items[0].number, 7);
+        assert_eq!(list.items[0].state, PrState::Open);
+        let one = r.pull_requests("https://github.com/O/r/pull/7/files", "open");
+        assert_eq!(one.items[0].number, 7, "{:?}", one.message);
+        let other = r.pull_requests("https://github.com/o/elsewhere/pull/7", "open");
+        assert!(other.available && other.items.is_empty());
+        assert!(other.message.unwrap().contains("o/elsewhere"));
         assert_eq!(list.items[0].author, "someone");
         assert_eq!(list.items[0].updated, 1_794_909_845);
         let (pr, b, h) = r.pull_request(7).unwrap();

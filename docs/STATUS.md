@@ -37,6 +37,10 @@ Then, also at the product owner's request:
   bar; switch, create and fetch through the user's own `git`; the index follows a switch by
   reindexing exactly the files that differ. `git status` is cached until git's files or the
   watched tree change (it costs 0.6 s on openclaw).
+- **Pull requests:** the main search matches the open ones on this computer (the list is read
+  from GitHub at most once a minute) and looks up a number or a link; *Find a pull request* in
+  Changes searches GitHub, in any state. Each one is a place of its own for Back and the trail.
+  Works with a `gh` that lacks `baseRefOid` (before late 2024).
 - **Compare:** any two branches, tags or commits, the working tree, or a pull request (through
   `gh`), without checking anything out. Functions and types added, deleted and modified,
   signature changes, calls added and removed, imports with what they resolve to on each

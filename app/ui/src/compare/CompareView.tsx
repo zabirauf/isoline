@@ -6,7 +6,6 @@ import type { Comparison } from "../ipc/bindings/Comparison";
 import type { GitRefs } from "../ipc/bindings/GitRefs";
 import type { GitStatus } from "../ipc/bindings/GitStatus";
 import type { ModuleMap } from "../ipc/bindings/ModuleMap";
-import type { PullRequest } from "../ipc/bindings/PullRequest";
 import { api, openExternal } from "../ipc/api";
 import { fmtAgo, fmtInt, fmtMs, plural } from "../lib/format";
 import { Icon } from "../components/Icon";
@@ -19,7 +18,9 @@ import { ImpactCallers } from "./ImpactCallers";
 import { defaultBase, defaultHead, WORKTREE } from "../lib/refs";
 import { usePeek } from "../components/Peek";
 import { Splitter, initialSplit } from "../file/Splitter";
-import { PrPicker, RefPicker } from "./Pickers";
+import type { PrRef } from "../lib/prs";
+import { PrPicker, RefPicker, type PrAsk } from "./Pickers";
+import { PrFinder } from "./PrFinder";
 import { ChangeGraphLegend, ChangeGraphView } from "./ChangeGraphView";
 import { FileList } from "./FileList";
 import { DiffPane, type RevealRequest } from "./DiffPane";
@@ -38,13 +39,12 @@ type View = "chapters" | "files" | "overview";
 
 const CHANGE_WORD = { added: "added", deleted: "deleted", modified: "signature changed", renamed: "renamed" } as const;
 
-export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpenAi }: { status: GitStatus | null; moduleMap: ModuleMap | null; request: CompareRequest; onOpenFile(path: string, line?: number | null): void; ai: AiStatus | null; onOpenAi(): void }) {
+export function CompareView({ pr, prAsk, onPr, status, moduleMap, request, onOpenFile, ai, onOpenAi }: { /** The pull request to read; null for two revisions. */ pr: PrRef | null; prAsk: PrAsk | null; onPr(pr: PrRef | null): void; status: GitStatus | null; moduleMap: ModuleMap | null; request: CompareRequest; onOpenFile(path: string, line?: number | null): void; ai: AiStatus | null; onOpenAi(): void }) {
   const [review, setReview] = useState<ChangeReview | null>(null);
   const [refs, setRefs] = useState<GitRefs | null>(null);
   const [base, setBase] = useState<string | null>(request.base);
   const [head, setHead] = useState<string | null>(request.head);
   const [threeDot, setThreeDot] = useState(true);
-  const [pr, setPr] = useState<PullRequest | null>(null);
   const [result, setResult] = useState<Comparison | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +66,6 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
 
   // A new request from the branch menu replaces the sides; null sides take the defaults.
   useEffect(() => {
-    setPr(null);
     setBase(request.base);
     setHead(request.head);
   }, [request.nonce]);
@@ -92,8 +91,12 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
       })
       .catch((e: unknown) => id === seq.current && setError(e instanceof Error ? e.message : String(e)))
       .finally(() => id === seq.current && setLoading(false));
-  }, [base, head, threeDot, pr]);
+  }, [base, head, threeDot, pr?.number]);
+  // Another pull request is another change: the last one must not stand under its title.
+  useEffect(() => setResult(null), [pr?.number]);
   useEffect(run, [run]);
+  /** What GitHub says about it, once its changes are read. */
+  const about = pr && result?.pr?.number === pr.number ? result.pr : null;
 
   // The chapters come from the comparison itself, so they are ready moments after it.
   const readStory = useCallback(() => {
@@ -163,20 +166,8 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
         <div className="cmp-title">
           {pr ? (
             <h2 className="page-h cmp-ask">
-              What{" "}
-              <a
-                className="link"
-                href={pr.url}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(e) => {
-                  e.preventDefault();
-                  void openExternal(pr.url);
-                }}
-              >
-                #{pr.number}
-              </a>{" "}
-              changes: {pr.title}
+              {about?.title ?? pr.title} <span className="pr-num">#{pr.number}</span>
+              {about && (about.state !== "open" ? <span className={`tag pr-${about.state}`}>{about.state}</span> : about.draft && <span className="tag">draft</span>)}
             </h2>
           ) : (
             <h2 className="page-h cmp-ask">
@@ -212,15 +203,27 @@ export function CompareView({ status, moduleMap, request, onOpenFile, ai, onOpen
           )}
           <span className="cmp-spacer" />
           {pr && (
-            <button type="button" className="iso-btn quiet" onClick={() => setPr(null)}>
-              Back to branches
+            <button type="button" className="iso-btn quiet" onClick={() => onPr(null)}>
+              Compare branches instead
             </button>
           )}
-          <PrPicker value={pr} github={!!status?.github} onPick={setPr} />
+          <PrPicker value={pr?.number ?? null} ask={prAsk} github={!!status?.github} onPick={onPr} />
         </div>
-        {pr && (
+        {about && (
           <p className="caption">
-            By {pr.author}, <code>{pr.headRef}</code> into <code>{pr.baseRef}</code>, updated {fmtAgo(pr.updated)}
+            By {about.author}, <code>{about.headRef}</code> into <code>{about.baseRef}</code>, updated {fmtAgo(about.updated)}.{" "}
+            <a
+              className="link"
+              href={about.url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternal(about.url);
+              }}
+            >
+              Open on GitHub
+            </a>
           </p>
         )}
         <div className="cmp-views" hidden={!!result && !result.files.length && !loading}>
@@ -261,7 +264,7 @@ Reading the change…<span className="pbar indet"><span /></span>
               <b>{result.head.label}</b> and <b>{result.base.label}</b> hold the same code.
             </p>
           )}
-          <p>Pick another branch, tag or commit above{status?.github ? ", or a pull request on the right" : ""}. The change is then put into chapters, so you read the core first.</p>
+          <p>Pick another branch, tag or commit above{status?.github ? ", or a pull request below" : ""}. The change is then put into chapters, so you read the core first.</p>
           <div className="row-btns">
             {behind && (
               <button type="button" className="iso-btn" onClick={() => setThreeDot(false)}>
@@ -281,6 +284,12 @@ Reading the change…<span className="pbar indet"><span /></span>
               </button>
             )}
           </div>
+          {status?.github && (
+            <section className="pr-inline" aria-label="Pull requests">
+              <h3>Pull requests</h3>
+              <PrFinder current={pr?.number ?? null} onPick={onPr} />
+            </section>
+          )}
         </div>
       )}
       {error && (

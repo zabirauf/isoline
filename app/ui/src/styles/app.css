@@ -87,6 +87,7 @@ kbd { font: 11.5px/16px var(--font-mono); border: 1px solid var(--line); border-
 .search-pop li.empty { cursor: default; color: var(--muted); font-size: 13px; }
 .search-pop li.pop-h { min-height: 0; cursor: default; font-size: 12px; color: var(--muted); }
 .search-pop .hn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; }
+.search-pop .hn.words { font-weight: 500; font-size: 13px; }
 .search-pop .hp { flex: 1 1 0; min-width: 60px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-pop li .iso-btn-drill { visibility: hidden; }
 .search-pop li.on .iso-btn-drill { visibility: visible; }
@@ -266,6 +267,14 @@ button.ty:hover { text-decoration: underline; text-underline-offset: 2px; text-d
 .ref-btn { max-width: 300px; }
 .ref-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; line-height: 18px; }
 .ref-val.mono { font-size: 13px; }
+.pr-find { gap: 8px; }
+.pr-find .iso-seg { align-self: flex-start; }
+.pr-find .pick-label { font-size: 13px; }
+.pick-list.stale { opacity: .55; }
+.tag.pr-merged { color: var(--ext); background: var(--ext-soft); }
+.tag.pr-closed { color: var(--warn); background: var(--warn-soft); }
+.pr-inline { align-self: stretch; display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
+.pr-inline h3 { font: 600 15px/1.3 var(--font-display); }
 .pr-num { font: 600 12.5px var(--font-mono); color: var(--muted); }
 .cmp-sum { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .cmp-loading { display: inline-flex; align-items: center; gap: 8px; }

@@ -43,6 +43,8 @@ import { FlowsPage } from "./story/FlowsPage";
 import { StoryPage } from "./story/StoryPage";
 import { PathPage } from "./story/PathPage";
 import { CompareView, type CompareRequest } from "./compare/CompareView";
+import type { PrAsk } from "./compare/Pickers";
+import type { PrRef } from "./lib/prs";
 
 const ROOT: Place = { kind: "map", path: "" };
 const TYPING = "input, textarea, select, .monaco-editor, [contenteditable='true'], .term-panel";
@@ -176,12 +178,31 @@ function Shell() {
   const openConnect = useCallback((from: string, to: string) => go({ kind: "connect", from, to }), [go]);
   const openFlows = useCallback(() => go({ kind: "flows" }), [go]);
   const openAbout = useCallback(() => go({ kind: "about" }), [go]);
+  // The bar's Changes goes back to the pull request being read, if there is one.
+  const prNow = place.kind === "changes" ? (place.pr ?? null) : undefined;
+  const lastPr = useRef<PrRef | null>(null);
+  if (prNow !== undefined) lastPr.current = prNow;
+  const [prAsk, setPrAsk] = useState<PrAsk | null>(null);
   const openChanges = useCallback(
     (sides?: { base: string | null; head: string | null }) => {
       setCompareReq((r) => (r && !sides ? r : { base: sides?.base ?? null, head: sides?.head ?? null, nonce: (r?.nonce ?? 0) + 1 }));
-      go({ kind: "changes" });
+      go({ kind: "changes", pr: sides ? null : lastPr.current });
     },
     [go],
+  );
+  const openPr = useCallback(
+    (pr: PrRef | null) => {
+      setCompareReq((r) => r ?? { base: null, head: null, nonce: 1 });
+      go({ kind: "changes", pr });
+    },
+    [go],
+  );
+  const findPr = useCallback(
+    (q: string) => {
+      openChanges();
+      setPrAsk((a) => ({ q, nonce: (a?.nonce ?? 0) + 1 }));
+    },
+    [openChanges],
   );
   /** A step of the trail. A folder that holds one folder shows that one, so a step up can lead
       to the level already on screen: then the next one up is meant. */
@@ -357,6 +378,8 @@ function Shell() {
         looks.current = null;
         commit(startHistory(ROOT));
         setCompareReq(null);
+        setPrAsk(null);
+        lastPr.current = null;
         setCoverage(null);
         setView(null);
         setArchitecture(null);
@@ -474,9 +497,9 @@ function Shell() {
     const seen: Place[] = [place];
     for (let i = history.entries.length - 1; i >= 0 && out.length < RECENT_MAX; i--) {
       const p = history.entries[i].place;
-      if ((p.kind !== "file" && p.kind !== "flow" && !(p.kind === "map" && p.path)) || seen.some((x) => samePlace(x, p))) continue;
+      if ((p.kind !== "file" && p.kind !== "flow" && !(p.kind === "map" && p.path) && !(p.kind === "changes" && p.pr)) || seen.some((x) => samePlace(x, p))) continue;
       seen.push(p);
-      out.push({ label: describe(p), where: p.path, icon: p.kind === "map" ? "map" : p.kind === "file" ? "file" : "flow", go: () => go(p) });
+      out.push({ label: describe(p), where: p.kind === "changes" ? (p.pr?.title ?? "") : p.path, icon: p.kind === "changes" ? "changes" : p.kind === "map" ? "map" : p.kind === "file" ? "file" : "flow", go: () => go(p) });
     }
     return out;
   }, [history, place, go]);
@@ -502,7 +525,7 @@ function Shell() {
             <RepoMenu repo={repo} recent={recent} onOpen={(p) => void openRepo(p)} onPick={() => void pickRepo()} onAbout={openAbout} />
             {git?.isRepo && <BranchMenu status={git} onSwitched={onSwitched} onStatus={setGit} onCompare={(base, head) => openChanges({ base, head })} />}
             <Places area={place.kind === "about" ? null : areaOf(place)} git={!git || git.isRepo} onMap={() => openMap("")} onFlows={openFlows} onChanges={() => openChanges()} />
-            <SearchBox recent={recentPlaces} onPick={(h) => openFile(h.path, { line: h.line, symbol: h.kind === "symbol" ? h.name : null })} onFlow={openFlow} />
+            <SearchBox github={git?.github ? repo.root : null} onPr={openPr} onFindPr={findPr} recent={recentPlaces} onPick={(h) => openFile(h.path, { line: h.line, symbol: h.kind === "symbol" ? h.name : null })} onFlow={openFlow} />
           </>
         ) : (
           <span className="brand">
@@ -533,7 +556,7 @@ onGuide={startGuide}
             {!repo && <StartScreen recent={recent} onOpen={(p) => void openRepo(p)} onPick={() => void pickRepo()} busy={busy} error={openError} />}
             {repo && compareReq && (
               <div className="compare-host" hidden={place.kind !== "changes"}>
-                <CompareView status={git} moduleMap={moduleMap} request={compareReq} onOpenFile={(p, line) => openFile(p, { line })} ai={ai} onOpenAi={() => askAi()} />
+                <CompareView key={repo.root} pr={lastPr.current} prAsk={prAsk} onPr={openPr} status={git} moduleMap={moduleMap} request={compareReq} onOpenFile={(p, line) => openFile(p, { line })} ai={ai} onOpenAi={() => askAi()} />
               </div>
             )}
             {repo && place.kind === "map" && (

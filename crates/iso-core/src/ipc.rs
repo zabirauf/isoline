@@ -688,6 +688,12 @@ ipc! {
         pub commits: Vec<GitCommit>,
     }
 
+    pub enum PrState {
+        Open,
+        Closed,
+        Merged,
+    }
+
     pub struct PullRequest {
         pub number: u32,
         pub title: String,
@@ -695,6 +701,7 @@ ipc! {
         pub head_ref: String,
         pub base_ref: String,
         pub draft: bool,
+        pub state: PrState,
         pub url: String,
         /// Last update, unix seconds.
         #[cfg_attr(feature = "ts", ts(type = "number"))]
@@ -705,7 +712,8 @@ ipc! {
     }
 
     /// Returned by `git_prs`. `available` is false when `gh` is missing or not signed in;
-    /// `message` then says what to do.
+    /// `message` then says what to do. With it true and no items, `message` can say why a link
+    /// or number found nothing.
     pub struct PullRequests {
         pub available: bool,
         pub message: Option<String>,

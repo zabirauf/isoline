@@ -27,6 +27,7 @@ import { unpackTree } from "../lib/packedTree";
 import type { ReviewState } from "./bindings/ReviewState";
 import type { GitRefs } from "./bindings/GitRefs";
 import type { GitStatus } from "./bindings/GitStatus";
+import type { PrState } from "./bindings/PrState";
 import type { PullRequests } from "./bindings/PullRequests";
 import type { AiConfig } from "./bindings/AiConfig";
 import type { AiConfigUpdate } from "./bindings/AiConfigUpdate";
@@ -186,7 +187,7 @@ export interface Backend {
   /** Switch to a branch; `origin/foo` makes or reuses a local tracking branch `foo`. */
   gitSwitch(name: string, create: boolean): Promise<GitStatus>;
   gitFetch(): Promise<GitStatus>;
-  gitPrs(): Promise<PullRequests>;
+  gitPrs(query: string, state: PrState | "all"): Promise<PullRequests>;
   /** `head` may be "worktree"; with `pr`, base and head are ignored. */
   compare(base: string, head: string, threeDot: boolean, pr?: number): Promise<Comparison>;
   compareFile(base: string, head: string, path: string, oldPath?: string): Promise<FileDiffText>;
@@ -262,7 +263,7 @@ async function createTauriBackend(): Promise<Backend> {
     gitRefs: () => call("git_refs"),
     gitSwitch: (name, create) => call("git_switch", { name, create }),
     gitFetch: () => call("git_fetch"),
-    gitPrs: () => call("git_prs"),
+    gitPrs: (query, prState) => call("git_prs", { query, prState }),
     compare: (base, head, threeDot, pr) => call("compare", { base, head, threeDot, pr: pr ?? null }),
     compareFile: (base, head, path, oldPath) => call("compare_file", { base, head, path, oldPath: oldPath ?? null }),
     aiReview: (comparison) => call("ai_review", { comparison }),
@@ -356,7 +357,7 @@ function createHttpBackend(): Backend {
     gitRefs: () => call("git_refs"),
     gitSwitch: (name, create) => call("git_switch", { name, create }),
     gitFetch: () => call("git_fetch"),
-    gitPrs: () => call("git_prs"),
+    gitPrs: (query, prState) => call("git_prs", { query, prState }),
     compare: (base, head, threeDot, pr) => call("compare", { base, head, threeDot, pr: pr ?? null }),
     compareFile: (base, head, path, oldPath) => call("compare_file", { base, head, path, oldPath: oldPath ?? null }),
     aiReview: (comparison) => call("ai_review", { comparison }),
@@ -476,7 +477,7 @@ export const api = {
   gitRefs: async () => (await backend()).gitRefs(),
   gitSwitch: async (name: string, create: boolean) => (await backend()).gitSwitch(name, create),
   gitFetch: async () => (await backend()).gitFetch(),
-  gitPrs: async () => (await backend()).gitPrs(),
+  gitPrs: async (query: string, state: PrState | "all") => (await backend()).gitPrs(query, state),
   compare: async (base: string, head: string, threeDot: boolean, pr?: number) => (await backend()).compare(base, head, threeDot, pr),
   compareFile: async (base: string, head: string, path: string, oldPath?: string) => (await backend()).compareFile(base, head, path, oldPath),
   aiReview: async (comparison: Comparison) => (await backend()).aiReview(comparison),

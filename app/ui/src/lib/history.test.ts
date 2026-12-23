@@ -6,6 +6,16 @@ const map = (path: string): Place => ({ kind: "map", path });
 const file = (path: string, symbol: string | null = null): Place => ({ kind: "file", path, symbol, line: null });
 
 describe("history", () => {
+  it("keeps each pull request as its own place under Changes", () => {
+    const pr = (number: number): Place => ({ kind: "changes", pr: { number, title: "Fix" } });
+    const h = visit(visit(startHistory({ kind: "changes" }), pr(7), null), pr(8), null);
+    expect(h.entries.length).toBe(3);
+    expect(visit(h, pr(8), null)).toBe(h);
+    expect(label(pr(7))).toBe("Pull request #7");
+    expect(trail(pr(7), "shop").map((c) => c.label)).toEqual(["shop", "Changes", "#7 Fix"]);
+    expect(trail(pr(7), "shop")[1].to).toEqual({ kind: "changes" });
+  });
+
   it("gives a place back as it looked when it was left", () => {
     let h = startHistory(map(""));
     h = visit(h, map("src"), { selected: "src" });

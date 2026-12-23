@@ -1,9 +1,11 @@
-// Jump to any file or function by name. "/" or Cmd-K focuses it from anywhere. Empty, it offers
+// Jump to any file, function or pull request by name. "/" or Cmd-K focuses it from anywhere. Empty, it offers
 // the places seen last. A function can be opened, or followed as a flow.
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { SearchHit } from "../ipc/bindings/SearchHit";
 import { api } from "../ipc/api";
 import { dirname, plural } from "../lib/format";
+import type { PullRequest } from "../ipc/bindings/PullRequest";
+import { matchPrs, namesPr, openPrs, type PrRef } from "../lib/prs";
 import { Icon, type IconName } from "./Icon";
 
 export interface Recent {
@@ -15,9 +17,27 @@ export interface Recent {
 
 const runs = (h: SearchHit) => h.symbolKind === "function" || h.symbolKind === "method";
 
-export function SearchBox({ recent, onPick, onFlow }: { recent: Recent[]; onPick(hit: SearchHit): void; onFlow(path: string, unit: string): void }) {
+/** Files and functions shown before the pull requests, and how many of those. */
+const HITS_FIRST = 8;
+const PRS_SHOWN = 4;
+
+interface Row {
+  key: string;
+  icon: IconName;
+  name: string;
+  where: string;
+  /** A sentence, not a name from code. */
+  words?: boolean;
+  /** Set above the row. */
+  head?: string;
+  flow?(): void;
+  pick(): void;
+}
+
+export function SearchBox({ github, recent, onPick, onFlow, onPr, onFindPr }: { /** The repo's root when it is on GitHub. */ github: string | null; onPr(pr: PrRef): void; onFindPr(q: string): void; recent: Recent[]; onPick(hit: SearchHit): void; onFlow(path: string, unit: string): void }) {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [prs, setPrs] = useState<{ q: string; items: PullRequest[]; message: string | null } | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -51,39 +71,85 @@ export function SearchBox({ recent, onPick, onFlow }: { recent: Recent[]; onPick
     return () => clearTimeout(t);
   }, [query]);
 
+  // Words are matched with the open pull requests here; a number or a link is looked up.
+  const named = namesPr(query);
+  useEffect(() => {
+    if (!github || query.length < 2) return setPrs(null);
+    let alive = true;
+    const t = setTimeout(
+      () =>
+        (named ? api.gitPrs(query, "all") : openPrs(github)).then(
+          (r) => alive && setPrs({ q: query, items: named && !/^\d+$/.test(query) ? r.items : named ? r.items.filter((p) => p.number === +query) : matchPrs(r.items, query), message: r.message }),
+          () => alive && setPrs(null),
+        ),
+      named ? 300 : 90,
+    );
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [github, query, named]);
+
   const done = (f: () => void) => {
     setOpen(false);
     setQ("");
     input.current?.blur();
     f();
   };
-  const count = query ? (hits?.length ?? 0) : recent.length;
+  const hitRow = (h: SearchHit): Row => ({
+    key: h.kind + h.path + h.name + (h.line ?? ""),
+    icon: h.kind === "file" ? "file" : "code",
+    name: h.name,
+    where: h.kind === "file" ? dirname(h.path) : `${h.path}${h.line ? `:${h.line}` : ""}`,
+    flow: runs(h) ? () => onFlow(h.path, h.name) : undefined,
+    pick: () => onPick(h),
+  });
+  const rows = ((): Row[] => {
+    if (!query) return recent.map((r, i) => ({ key: String(i), icon: r.icon, name: r.label, where: r.where, pick: r.go }));
+    const code = (hits ?? []).map(hitRow);
+    if (!github || query.length < 2) return code;
+    const pulls: Row[] = (prs?.items ?? []).slice(0, PRS_SHOWN).map((p) => ({ key: `pr${p.number}`, icon: "changes", name: `#${p.number} ${p.title}`, words: true, where: p.state === "open" ? p.author : `${p.author}, ${p.state}`, pick: () => onPr({ number: p.number, title: p.title }) }));
+    if (!named) pulls.push({ key: "find-pr", icon: "search", name: `Search all pull requests for “${query}”`, words: true, where: "on GitHub", pick: () => onFindPr(query) });
+    if (pulls.length) pulls[0] = { ...pulls[0], head: "Pull requests" };
+    if (named) return [...pulls, ...code.map((r, i) => (i || !pulls.length ? r : { ...r, head: "Files and functions" }))];
+    const rest = code.slice(HITS_FIRST);
+    return [...code.slice(0, HITS_FIRST), ...pulls, ...rest.map((r, i) => (i ? r : { ...r, head: "More files and functions" }))];
+  })();
+  const count = rows.length;
   const enter = (flow: boolean) => {
-    if (!query) return recent[active] && done(recent[active].go);
-    const h = hits?.[active];
-    if (h) done(() => (flow && runs(h) ? onFlow(h.path, h.name) : onPick(h)));
+    // The rows of an earlier word are still there for a moment.
+    if (query && !hits && !(named && prs?.q === query)) return;
+    const r = rows[active];
+    if (r) done((flow && r.flow) || r.pick);
   };
   const show = open && (query.length > 0 || recent.length > 0);
-  const row = (i: number, props: { key: string; icon: IconName; name: string; where: string; flow?: () => void; pick: () => void }) => (
-    <li key={props.key} id={`hit-${i}`} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => e.preventDefault()} onMouseEnter={() => setActive(i)} onClick={() => done(props.pick)}>
-      <Icon name={props.icon} />
-      <code className="hn">{props.name}</code>
-      <span className="hp">{props.where}</span>
-      {props.flow && (
-        <button
-          type="button"
-          tabIndex={-1}
-          className="iso-btn-drill"
-          title="See what happens when it runs (Shift+Enter)"
-          onClick={(e) => {
-            e.stopPropagation();
-            done(props.flow!);
-          }}
-        >
-          Flow
-        </button>
+  const row = (props: Row, i: number) => (
+    <Fragment key={props.key}>
+      {props.head && (
+        <li className="pop-h" role="presentation">
+          {props.head}
+        </li>
       )}
-    </li>
+      <li id={`hit-${i}`} role="option" aria-selected={i === active} className={i === active ? "on" : ""} onMouseDown={(e) => e.preventDefault()} onMouseEnter={() => setActive(i)} onClick={() => done(props.pick)}>
+        <Icon name={props.icon} />
+        {props.words ? <span className="hn words">{props.name}</span> : <code className="hn">{props.name}</code>}
+        <span className="hp">{props.where}</span>
+        {props.flow && (
+          <button
+            type="button"
+            tabIndex={-1}
+            className="iso-btn-drill"
+            title="See what happens when it runs (Shift+Enter)"
+            onClick={(e) => {
+              e.stopPropagation();
+              done(props.flow!);
+            }}
+          >
+            Flow
+          </button>
+        )}
+      </li>
+    </Fragment>
   );
   return (
     <div className="searchbox main-search" data-guide="search">
@@ -92,8 +158,8 @@ export function SearchBox({ recent, onPick, onFlow }: { recent: Recent[]; onPick
         ref={input}
         className="iso-search top-search"
         type="text"
-        placeholder="Go to a file or function"
-        aria-label="Go to a file or function"
+        placeholder={github ? "File, function or pull request" : "Go to a file or function"}
+        aria-label={github ? "Go to a file, function or pull request" : "Go to a file or function"}
         aria-expanded={show}
         aria-controls="search-results"
         aria-activedescendant={show && count ? `hit-${active}` : undefined}
@@ -122,21 +188,10 @@ export function SearchBox({ recent, onPick, onFlow }: { recent: Recent[]; onPick
       {show && (
         <ul className="search-pop" id="search-results" role="listbox" aria-label={query ? "Search results" : "Places seen last"}>
           {!query && <li className="pop-h" role="presentation">Seen last</li>}
-          {!query && recent.map((r, i) => row(i, { key: String(i), icon: r.icon, name: r.label, where: r.where, pick: r.go }))}
-          {query && !hits && <li className="empty">Searching…</li>}
-          {query && hits?.length === 0 && <li className="empty">{failed ? "The search did not work. Try again." : `No file or function matches “${query}”.`}</li>}
-          {query &&
-            hits?.map((h, i) =>
-              row(i, {
-                key: h.kind + h.path + h.name + (h.line ?? ""),
-                icon: h.kind === "file" ? "file" : "code",
-                name: h.name,
-                where: h.kind === "file" ? dirname(h.path) : `${h.path}${h.line ? `:${h.line}` : ""}`,
-                flow: runs(h) ? () => onFlow(h.path, h.name) : undefined,
-                pick: () => onPick(h),
-              }),
-            )}
-          {query && !!hits?.length && <li className="sr-only" role="presentation" aria-live="polite">{plural(hits.length, "result")}</li>}
+          {query && !hits && !rows.length && <li className="empty">Searching…</li>}
+          {query && hits?.length === 0 && !prs?.items.length && <li className="empty">{failed ? "The search did not work. Try again." : (named && prs?.q === query && prs.message) || `No file or function matches “${query}”.`}</li>}
+          {rows.map(row)}
+          {query && count > 0 && <li className="sr-only" role="presentation" aria-live="polite">{plural(count, "result")}</li>}
         </ul>
       )}
     </div>

@@ -5,14 +5,30 @@
 //! extractors recorded: declared types of parameters, fields and variables, return types,
 //! base classes, imports. A step that leads nowhere ends the search: nothing is matched by
 //! bare name across the repo.
+//!
+//! One step of indirection is followed where the source says what it stands for:
+//! - a variable called by its name is what it was bound to (`const run = start`, with or
+//!   without a cast, `const run = given ?? start`), and hides the file's own `run`. A variable
+//!   that is assigned again stands for nothing;
+//! - a dynamic import is the module it loads, also through `() => import("./x.js")`, a
+//!   `.then((m) => …)` callback and `Promise.all([…])`;
+//! - a generic function gives what its arguments say: `blocking(|| Engine::open(p))` with
+//!   `fn blocking<T>(f: impl FnOnce() -> Result<T>) -> CmdResult<T>` is a `CmdResult` of what
+//!   `Engine::open` returns;
+//! - a command sent by name (`invoke("open_repo")`) reaches the one function that handles it.
+//!
+//! A call is put in another package only when the receiver is known to be that package's:
+//! what a container or a generic function of a package gives back (`Arc::clone(&x)`,
+//! `from_str::<T>(…)`, `State<'_, AppState>`) is the caller's type, so a method on it is
+//! unknown unless its type can be read.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use iso_core::{
-    CallFact, Confidence, FileFacts, FileId, ImportKind, Language, SymbolFact, SymbolId,
-    SymbolKind, TypeFact, TypeFactKind,
+    CallFact, CommandFact, Confidence, FileFacts, FileId, ImportKind, Language, SymbolFact,
+    SymbolId, SymbolKind, TypeFact, TypeFactKind,
 };
 use iso_index::ImportRow;
 
@@ -61,6 +77,13 @@ pub(crate) struct Names {
     owners: HashSet<String>,
     /// Variables at module top level.
     vars: HashMap<String, String>,
+    /// Specifier to file, for `import("./x.js")` read as an expression.
+    loads: HashMap<String, FileId>,
+    /// Function to the type parameters its result names: (type parameter, index of the
+    /// parameter that binds it, that parameter's type).
+    generics: HashMap<String, Vec<(String, usize, String)>>,
+    /// Functions of the file that handle a command of their name (`#[tauri::command]`).
+    pub commands: HashSet<String>,
 }
 
 impl Names {
@@ -68,6 +91,7 @@ impl Names {
         path: &str,
         lang: Language,
         types: &[TypeFact],
+        commands: &[CommandFact],
         imports: &[ImportRow],
     ) -> Names {
         let mut n = Names {
@@ -81,8 +105,20 @@ impl Names {
             extends: HashMap::new(),
             owners: HashSet::new(),
             vars: HashMap::new(),
+            loads: HashMap::new(),
+            generics: HashMap::new(),
+            commands: commands
+                .iter()
+                .filter(|c| c.handler)
+                .filter_map(|c| c.symbol.clone())
+                .collect(),
         };
         for i in imports {
+            if i.kind == ImportKind::Dynamic
+                && let Some(f) = i.resolved
+            {
+                n.loads.insert(i.specifier.clone(), f);
+            }
             let glob = i.names.iter().any(|x| x.name == "*" && x.alias.is_none());
             if glob
                 && matches!(lang, Language::Rust | Language::Python)
@@ -124,6 +160,14 @@ impl Names {
                     n.vars.insert(t.name.clone(), t.ty.clone());
                 }
                 TypeFactKind::Var => {}
+                TypeFactKind::Generic => {
+                    if let Some((i, ty)) = t.ty.split_once(':')
+                        && let Ok(i) = i.parse()
+                    {
+                        let g = n.generics.entry(owner.to_string()).or_default();
+                        g.push((t.name.clone(), i, ty.to_string()));
+                    }
+                }
             }
         }
         n
@@ -151,7 +195,13 @@ impl FileScope {
         facts: FileFacts,
         imports: &[ImportRow],
     ) -> FileScope {
-        let names = Arc::new(Names::new(path, lang, &facts.types, imports));
+        let names = Arc::new(Names::new(
+            path,
+            lang,
+            &facts.types,
+            &facts.commands,
+            imports,
+        ));
         let mut symbols: Vec<u32> = (0..facts.symbols.len() as u32).collect();
         symbols.sort_by_key(|&i| (&facts.symbols[i as usize].qualified_name, i));
         let mut vars: Vec<u32> = (0..facts.types.len() as u32)
@@ -223,6 +273,20 @@ impl FileScope {
     }
 }
 
+impl FileScope {
+    /// How many times `owner` binds the variable `name`.
+    fn bindings(&self, name: &str, owner: Option<&str>) -> usize {
+        let at = |i: &u32| &self.facts.types[*i as usize];
+        let from = self.vars.partition_point(|i| at(i).name.as_str() < name);
+        self.vars[from..]
+            .iter()
+            .map(at)
+            .take_while(|t| t.name == name)
+            .filter(|t| t.owner.as_deref() == owner)
+            .count()
+    }
+}
+
 /// The receiver of a call fact, as [`Resolver::resolve`] takes it.
 pub(crate) fn receiver(c: &CallFact) -> Option<Cow<'_, str>> {
     let r = c.receiver.as_deref()?;
@@ -257,14 +321,21 @@ enum Val {
         file: FileId,
         within: Option<String>,
         made_by: Option<(FileId, String)>,
+        /// What the type parameters in `text` stand for at this call.
+        env: Env,
     },
     Instance(Ty),
     /// The type itself: static methods, constructors.
     Class(Ty),
     Module(FileId),
+    /// The promise of a module: `import("./x.js")` before it is awaited.
+    Loading(FileId),
     Func(Found),
     External(String, String),
 }
+
+/// Type parameters of a generic function and the values a call bound them to.
+type Env = Option<Arc<Vec<(String, Val)>>>;
 
 /// Where an expression is read.
 #[derive(Clone, Copy)]
@@ -303,12 +374,25 @@ impl Resolver<'_> {
             steps: 0,
         };
         let Some(recv) = receiver else {
+            // A command sent by name reaches its handler, when exactly one function handles it.
+            if let Some(c) = self.command_sent(name, line) {
+                return match self.table.command(&c.name) {
+                    Some(f) => Callee::Symbol {
+                        id: f.id,
+                        file: f.file,
+                        name: f.name,
+                        kind: f.kind,
+                        confidence: Confidence::Heuristic,
+                    },
+                    None => unknown,
+                };
+            }
             return match self.function(name, cx) {
                 Some(v) => self.callee(v, None),
                 None => unknown,
             };
         };
-        let Some(v) = self.eval(recv, cx) else {
+        let Some(v) = self.eval(recv, cx).map(|v| self.settle(v)) else {
             return unknown;
         };
         if let Val::Module(f) = &v
@@ -337,9 +421,16 @@ impl Resolver<'_> {
                 file,
                 within,
                 made_by,
+                ..
             } => {
                 let ty = self.named(&text, file, within.as_deref(), 0);
                 match ty {
+                    // A wrapper around a type of the repo that has this method too.
+                    Some(Ty::External(..))
+                        if self.inner_has(&text, file, within.as_deref(), name) =>
+                    {
+                        (type_label(&text), made_by)
+                    }
                     Some(Ty::External(module, ty)) => {
                         return Callee::External {
                             module,
@@ -390,6 +481,41 @@ impl Resolver<'_> {
         }
     }
 
+    /// The command that the call of `name` on `line` sends: `invoke("open_repo", …)`.
+    /// `None` too when the line sends two commands: which call is which is not recorded.
+    pub(crate) fn command_sent(&self, name: &str, line: u32) -> Option<&CommandFact> {
+        let mut sent = self
+            .scope
+            .facts
+            .commands
+            .iter()
+            .filter(|c| !c.handler && c.line == line && c.via == name);
+        let first = sent.next()?;
+        sent.all(|c| c.name == first.name).then_some(first)
+    }
+
+    fn is_rust(&self) -> bool {
+        self.scope.lang == Language::Rust
+    }
+
+    /// The value is a standard container (`Option<T>`, `Mutex<T>`), not a type of the repo
+    /// with such a name.
+    fn is_container(&self, v: &Val) -> bool {
+        let Val::Of {
+            text, file, within, ..
+        } = v
+        else {
+            return false;
+        };
+        let (head, _) = generic(strip_refs(text));
+        let last = head.rsplit(['.', ':']).next().unwrap_or(head);
+        has(CONTAINERS, last)
+            && !matches!(
+                self.type_named(*file, within.as_deref(), last),
+                Some(Ty::Repo(..))
+            )
+    }
+
     fn names(&self, file: FileId) -> Option<Arc<Names>> {
         if file == self.scope.id {
             return Some(Arc::clone(&self.scope.names));
@@ -410,9 +536,52 @@ impl Resolver<'_> {
         if name.contains("::") {
             return self.path(name, cx);
         }
-        let v = self
-            .name(name, cx)
-            .filter(|v| matches!(v, Val::Func(_) | Val::Class(_) | Val::External(..)));
+        let callable = |v: &Val| matches!(v, Val::Func(_) | Val::Class(_) | Val::External(..));
+        // A variable of the function stands for what it was bound to (`const run = start`),
+        // and hides whatever else the file calls by that name.
+        if cx.file == self.scope.id
+            && cx.before > 0
+            && let Some((i, t)) = self.scope.var(name, cx.within, cx.line, cx.before)
+            && t.owner.is_some()
+            // `if let Ok(state) = state(window)` calls what the name meant before.
+            && !(t.line == cx.line && head_of(&t.ty) == Some(name))
+        {
+            let owner = t.owner.as_deref();
+            // Python has no declarations: a name bound twice in a function is one variable
+            // that was assigned again, and which value is called is not known.
+            if self.scope.lang == Language::Python && self.scope.bindings(name, owner) > 1 {
+                return None;
+            }
+            // What a package's function returned is not that function.
+            let made = t.ty.contains('(');
+            let at = Some((t.line, i));
+            let v = match t.ty.split_once(" ?? ") {
+                // `const run = override ?? start`: the one side that is a known function.
+                Some((left, right)) if !made => {
+                    let side = |e: &str| {
+                        self.written(&format!("={e}"), cx.file, owner, cx.steps, at)
+                            .filter(|v| matches!(v, Val::Func(_) | Val::Class(_)))
+                    };
+                    match (side(&left[1..]), side(right)) {
+                        (Some(v), None) | (None, Some(v)) => Some(v),
+                        _ => None,
+                    }
+                }
+                Some(_) => None,
+                None => self
+                    .written(&t.ty, cx.file, owner, cx.steps, at)
+                    .filter(|v| callable(v) && !(made && matches!(v, Val::External(..)))),
+            };
+            // `const { open } = await load()`: when nothing is known about what `load` gives,
+            // `open` is still most likely the `open` this file knows by that name.
+            let member =
+                t.ty.strip_suffix(name)
+                    .is_some_and(|r| r.starts_with('=') && r.ends_with('.'));
+            if v.is_some() || !member {
+                return v;
+            }
+        }
+        let v = self.name(name, cx).filter(callable);
         let own = matches!(&v, Some(Val::Func(f)) if f.file == cx.file)
             || matches!(&v, Some(Val::Class(Ty::Repo(f, _))) if *f == cx.file);
         if own {
@@ -423,6 +592,13 @@ impl Resolver<'_> {
             .filter(|f| !f.kind.is_callable() && !f.kind.is_type_like())
             .map(Val::Func)
             .or(v)
+            // A constant no other file can name: `const run = start` at the top of the file.
+            .or_else(|| {
+                let names = self.names(cx.file)?;
+                let alias = names.vars.get(name).filter(|t| !t.contains('('))?;
+                self.written(alias, cx.file, None, cx.steps + 1, None)
+                    .filter(callable)
+            })
     }
 
     /// The function a constant stands for: `export const t = translate`.
@@ -551,6 +727,7 @@ impl Resolver<'_> {
                 file,
                 within: within.map(str::to_string),
                 made_by: None,
+                env: None,
             });
         };
         let (line, before) = at.unwrap_or((0, 0));
@@ -766,6 +943,15 @@ impl Resolver<'_> {
             let inner = args.iter().find(|a| !a.starts_with('\''))?;
             return self.named(inner, file, within, depth + 1);
         }
+        // Wrappers of other packages that deref to what they hold: `tauri::State<'_, T>`.
+        if has(DEREF_OUTSIDE, last)
+            && !args.is_empty()
+            && self.is_rust()
+            && !matches!(self.type_named(file, within, last), Some(Ty::Repo(..)))
+        {
+            let inner = args.iter().find(|a| !a.starts_with('\''))?;
+            return self.named(inner, file, within, depth + 1);
+        }
         if t.ends_with("[]") || !head.chars().all(|c| is_word(c) || matches!(c, '.' | ':')) {
             return None;
         }
@@ -821,8 +1007,14 @@ impl Resolver<'_> {
                 file,
                 within,
                 made_by,
+                ..
             } => {
                 let ty = self.named(text, *file, within.as_deref(), depth);
+                if matches!(ty, Some(Ty::External(..)))
+                    && self.inner_has(text, *file, within.as_deref(), name)
+                {
+                    return None;
+                }
                 if let Some(ty) = ty
                     && let Some(m) = self.member(&Val::Instance(ty), name, depth + 1)
                 {
@@ -888,7 +1080,7 @@ impl Resolver<'_> {
                     format!("{n}.{name}")
                 },
             )),
-            Val::Func(_) => None,
+            Val::Func(_) | Val::Loading(_) => None,
         }
     }
 
@@ -924,22 +1116,129 @@ impl Resolver<'_> {
             .find(|f| f.file != file && self.type_named(f.file, None, bare).as_ref() == Some(&want))
     }
 
-    fn call(&self, v: Val) -> Option<Val> {
+    /// What calling `v` gives. `args` is the text between the parentheses, read at `cx`.
+    fn call(&self, v: Val, args: &str, cx: Cx) -> Option<Val> {
+        let steps = cx.steps;
         match v {
             Val::Func(f) => {
                 let names = self.names(f.file)?;
                 let text = names.returns.get(&f.name).cloned().unwrap_or_default();
+                let env = names
+                    .generics
+                    .get(&f.name)
+                    .and_then(|g| self.bind_generics(g, args, cx));
+                // No declared type, one returned expression: `() => import("./x.js")`.
+                if text.starts_with('=')
+                    && let Some(v) = self.written(&text, f.file, Some(&f.name), steps, None)
+                {
+                    return Some(v);
+                }
+                let text = if text.starts_with('=') {
+                    String::new()
+                } else {
+                    text
+                };
                 Some(Val::Of {
                     text,
                     file: f.file,
                     within: Some(f.name.clone()),
                     made_by: Some((f.file, f.name)),
+                    env,
                 })
             }
             Val::Class(t) => Some(Val::Instance(t)),
+            Val::External(m, n) if self.scope.lang == Language::Rust => {
+                let mut segs = n.rsplit('.');
+                let (f, ty) = (segs.next().unwrap_or(""), segs.next().unwrap_or(""));
+                // A container gives back what was put in, and that is not known here.
+                if has(GENERIC_STD, ty) || has(GENERIC_STD, f) || m.ends_with("::mem") {
+                    return None;
+                }
+                // `Command::new()` is a `Command`.
+                let makes = ty.starts_with(|c: char| c.is_uppercase())
+                    && (matches!(f, "new" | "default" | "builder")
+                        || f.starts_with("new_")
+                        || f.starts_with("with_")
+                        || f.starts_with("from_"));
+                if makes {
+                    let ty = n[..n.len() - f.len() - 1].to_string();
+                    return Some(Val::Instance(Ty::External(m, ty)));
+                }
+                Some(Val::External(m, n))
+            }
             Val::External(..) => Some(v),
             _ => None,
         }
+    }
+
+    /// The values a call gives the type parameters of the callee: `T` in
+    /// `fn blocking<T>(f: impl FnOnce() -> Result<T>) -> CmdResult<T>` is what the closure
+    /// passed as `f` ends with.
+    fn bind_generics(&self, generics: &[(String, usize, String)], args: &str, cx: Cx) -> Env {
+        let args = split_top(args);
+        let mut env: Vec<(String, Val)> = Vec::new();
+        for (param, index, pattern) in generics {
+            if env.iter().any(|e| &e.0 == param) {
+                continue;
+            }
+            let Some(arg) = args.get(*index).map(|a| a.trim()) else {
+                continue;
+            };
+            let (arg, pattern) = match arg.strip_prefix("|| ") {
+                // A closure: the pattern is what the function type gives back.
+                Some(tail) => match pattern.split_once("->") {
+                    Some((_, gives)) => (tail, gives.trim()),
+                    None => continue,
+                },
+                None => (arg, pattern.as_str()),
+            };
+            let deeper = Cx {
+                steps: cx.steps + 1,
+                ..cx
+            };
+            if let Some(v) = self.eval(arg, deeper)
+                && let Some(v) = unify(pattern, self.settle(v), param, 0)
+            {
+                env.push((param.clone(), v));
+            }
+        }
+        (!env.is_empty()).then(|| Arc::new(env))
+    }
+
+    /// A value whose type is a type parameter is the value the call bound to it.
+    fn settle(&self, mut v: Val) -> Val {
+        for _ in 0..4 {
+            let Val::Of {
+                text,
+                env: Some(env),
+                ..
+            } = &v
+            else {
+                break;
+            };
+            let name = peel(text);
+            match env.iter().find(|e| e.0 == name) {
+                Some((_, bound)) => v = bound.clone(),
+                None => break,
+            }
+        }
+        v
+    }
+
+    /// The type text names an outside type that holds a type of the repo, and that type has
+    /// a member `name` (`Shared<Engine>` and `Engine::open`): a wrapper can deref to what it
+    /// holds, so whose `name` is called is not known. Standard containers never deref.
+    fn inner_has(&self, text: &str, file: FileId, within: Option<&str>, name: &str) -> bool {
+        if !self.is_rust() {
+            return false;
+        }
+        let (head, args) = generic(strip_refs(text));
+        let last = head.rsplit(['.', ':']).next().unwrap_or(head);
+        !has(CONTAINERS, last)
+            && args.iter().any(|a| match self.named(a, file, within, 3) {
+                Some(t @ Ty::Repo(..)) => self.member(&Val::Instance(t), name, 3).is_some(),
+                _ => false,
+            })
     }
 
     // ---- expressions
@@ -965,19 +1264,31 @@ impl Resolver<'_> {
             s = t;
         }
         if let Some(e) = s.strip_prefix("await ") {
-            return self.eval(e, deeper).map(|v| through(v, "await"));
+            return self
+                .eval(e, deeper)
+                .map(|v| self.settle(through(v, "await")));
         }
         let is_new = s.starts_with("new ");
         let s = s.strip_prefix("new ").unwrap_or(s);
         let (mut v, mut rest) = if s.starts_with('(') {
             let end = close(s)?;
             (self.eval(&s[1..end], deeper)?, &s[end + 1..])
+        } else if let Some(spec) = s.strip_prefix("import(\"") {
+            let (spec, rest) = spec.split_once("\")")?;
+            let file = *self.names(cx.file)?.loads.get(spec)?;
+            (Val::Loading(file), rest)
         } else {
             match self.dotted_module(s, cx.file) {
                 Some(found) => found,
                 None => {
                     let (head, rest) = split_head(s);
-                    (self.head(&head, cx)?, rest)
+                    let v = self.head(&head, cx)?;
+                    // `from_str::<Config>(…)`: the caller chose what an outside function gives.
+                    let chosen = s[..s.len() - rest.len()].contains("::<");
+                    if chosen && matches!(v, Val::External(..)) && self.is_rust() {
+                        return None;
+                    }
+                    (v, rest)
                 }
             }
         };
@@ -1001,12 +1312,13 @@ impl Resolver<'_> {
             };
             match c {
                 '(' => {
-                    v = self.call(v)?;
-                    rest = &rest[close(rest)? + 1..];
+                    let end = close(rest)?;
+                    v = self.settle(self.call(v, &rest[1..end], cx)?);
+                    rest = &rest[end + 1..];
                 }
                 '!' => rest = &rest[1..],
                 '?' if !rest.starts_with("?.") => {
-                    v = through(v, "?");
+                    v = self.settle(through(v, "?"));
                     rest = &rest[1..];
                 }
                 '.' | '?' => {
@@ -1017,20 +1329,33 @@ impl Resolver<'_> {
                         return None;
                     }
                     if name == "await" {
-                        v = through(v, name);
+                        v = self.settle(through(v, name));
                         rest = after;
                         continue;
                     }
                     // Generic arguments of a call: `.get::<T>()`.
-                    let after = match after.strip_prefix("::") {
-                        Some(g) if g.starts_with('<') => &g[close(g)? + 1..],
-                        _ => after,
+                    let (after, chosen) = match after.strip_prefix("::") {
+                        Some(g) if g.starts_with('<') => (&g[close(g)? + 1..], true),
+                        _ => (after, false),
                     };
                     let is_call = after.trim_start().starts_with('(');
+                    // `lock()` on a `Mutex<T>` is the standard one, wherever `Mutex` is from.
+                    if is_call
+                        && self.is_container(&v)
+                        && let Some(inner) = std_method(v.clone(), name)
+                    {
+                        v = self.settle(inner);
+                        let a = after.trim_start();
+                        rest = &a[close(a)? + 1..];
+                        continue;
+                    }
                     // A type can have a field and a method of the same name.
                     let field = if is_call { None } else { self.field(&v, name) };
                     if let Some(m) = field.or_else(|| self.member(&v, name, 0)) {
-                        v = m;
+                        if chosen && matches!(m, Val::External(..)) && self.is_rust() {
+                            return None;
+                        }
+                        v = self.settle(m);
                         rest = after;
                     } else if is_call {
                         v = std_method(v, name)?;
@@ -1097,6 +1422,15 @@ impl Resolver<'_> {
 }
 
 // ---- text
+
+/// The name an `=expression` type starts with.
+fn head_of(ty: &str) -> Option<&str> {
+    let e = ty.strip_prefix('=')?;
+    let e = e.trim_start_matches(['(', '&', '*']);
+    let e = e.strip_prefix("await ").unwrap_or(e);
+    let end = e.find(|c: char| !is_word(c)).unwrap_or(e.len());
+    Some(&e[..end])
+}
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$' | '#')
@@ -1236,11 +1570,15 @@ fn generic(t: &str) -> (&str, Vec<String>) {
 
 /// `await` and `?` on a value: what is inside the `Promise`, `Result` or `Option`.
 fn through(v: Val, op: &str) -> Val {
+    if let (Val::Loading(f), "await") = (&v, op) {
+        return Val::Module(*f);
+    }
     let Val::Of {
         text,
         file,
         within,
         made_by,
+        env,
     } = v
     else {
         return v;
@@ -1260,6 +1598,7 @@ fn through(v: Val, op: &str) -> Val {
         file,
         within,
         made_by,
+        env,
     }
 }
 
@@ -1270,6 +1609,7 @@ fn std_method(v: Val, name: &str) -> Option<Val> {
         file,
         within,
         made_by,
+        env,
     } = v
     else {
         // A value of a repo type: only the methods every type can derive.
@@ -1304,6 +1644,7 @@ fn std_method(v: Val, name: &str) -> Option<Val> {
         }
         ("Map" | "ReadonlyMap" | "WeakMap", "get") => args.get(1)?.clone(),
         (_, "find" | "at" | "pop" | "shift") if array.is_some() => array?,
+        ("Option" | "Result" | "Vec" | "HashMap", "clone" | "to_owned") => text,
         ("Option" | "Result" | "Vec" | "HashMap" | "Promise", _) => return None,
         (_, "clone" | "as_ref" | "as_mut" | "unwrap" | "expect" | "to_owned" | "borrow") => text,
         _ => return None,
@@ -1313,7 +1654,112 @@ fn std_method(v: Val, name: &str) -> Option<Val> {
         file,
         within,
         made_by,
+        env,
     })
+}
+
+/// Standard types and functions that hold or pass on a value of a type the caller chose.
+const GENERIC_STD: &[&str] = &[
+    "Arc", "Rc", "Box", "Cow", "Cell", "RefCell", "Mutex", "RwLock", "Option", "Result", "Some",
+    "Ok", "Err", "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "OnceLock",
+    "OnceCell", "LazyLock", "Lazy", "Pin", "Weak", "Default", "From", "Into", "Iterator",
+];
+
+/// Types that deref to what they hold, beside those `named` always opens.
+const DEREF_OUTSIDE: &[&str] = &[
+    "State",
+    "Data",
+    "Lazy",
+    "LazyLock",
+    "Pin",
+    "ManuallyDrop",
+    "Extension",
+    "Json",
+];
+
+/// Types whose own methods `std_method` knows.
+const CONTAINERS: &[&str] = &[
+    "Option", "Result", "Mutex", "RwLock", "RefCell", "OnceLock", "OnceCell", "LazyLock", "Vec",
+    "VecDeque", "HashMap", "BTreeMap",
+];
+
+fn has(list: &[&str], x: &str) -> bool {
+    list.contains(&x)
+}
+
+/// The name a type text comes down to through references and smart pointers.
+fn peel(text: &str) -> &str {
+    let mut t = strip_refs(text);
+    for _ in 0..6 {
+        let Some(open) = t.find('<').filter(|_| t.ends_with('>')) else {
+            break;
+        };
+        let head = t[..open].trim_end_matches("::");
+        let last = head.rsplit(['.', ':']).next().unwrap_or(head);
+        if !matches!(
+            last,
+            "Arc"
+                | "Rc"
+                | "Box"
+                | "Cow"
+                | "MutexGuard"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "Ref"
+                | "RefMut"
+        ) {
+            break;
+        }
+        let inner = &t[open + 1..t.len() - 1];
+        // A lifetime comes first: `Cow<'a, T>`.
+        let inner = match inner.split_once(',') {
+            Some((l, rest)) if l.trim_start().starts_with('\'') => rest,
+            _ => inner,
+        };
+        t = strip_refs(inner);
+    }
+    t
+}
+
+/// The value a type parameter stands for, when a value of type `pattern` is `v`:
+/// `Result<T>` against a value of type `Result<Arc<Engine>>` gives a value of type
+/// `Arc<Engine>`.
+fn unify(pattern: &str, v: Val, param: &str, depth: u32) -> Option<Val> {
+    let p = strip_refs(pattern);
+    if p == param {
+        return Some(v);
+    }
+    if depth > 4 {
+        return None;
+    }
+    let Val::Of {
+        text,
+        file,
+        within,
+        made_by,
+        env,
+    } = v
+    else {
+        return None;
+    };
+    let (ph, pa) = generic(p);
+    let (vh, va) = generic(strip_refs(&text));
+    let last = |h: &str| h.rsplit(['.', ':']).next().unwrap_or(h).to_string();
+    let (ph, vh) = (last(ph), last(vh));
+    // Aliases of `Result` keep the value first: `CmdResult<T>`.
+    if ph != vh && !(ph.ends_with("Result") && vh.ends_with("Result")) {
+        return None;
+    }
+    let word = |t: &str| t.split(|c: char| !is_word(c)).any(|w| w == param);
+    let at = pa.iter().position(|a| word(a))?;
+    let inner = Val::Of {
+        text: va.get(at)?.clone(),
+        file,
+        within,
+        made_by,
+        env,
+    };
+    unify(&pa[at], inner, param, depth + 1)
 }
 
 /// The name a type text starts with, to show for a call that leads nowhere.

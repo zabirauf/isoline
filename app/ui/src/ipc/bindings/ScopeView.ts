@@ -3,6 +3,7 @@ import type { ScopeBox } from "./ScopeBox";
 import type { ScopeCrumb } from "./ScopeCrumb";
 import type { ScopeLink } from "./ScopeLink";
 import type { ScopeOutside } from "./ScopeOutside";
+import type { ScopeRest } from "./ScopeRest";
 
 /**
  * Returned by `get_scope`: what is inside one folder, in reading order, and how the parts
@@ -23,6 +24,10 @@ crumbs: Array<ScopeCrumb>,
  */
 doc: string | null, 
 /**
+ * The file that `doc` was read from.
+ */
+docFrom: string | null, 
+/**
  * Parts of the folder, users first and foundations last (row, then size).
  */
 boxes: Array<ScopeBox>, links: Array<ScopeLink>, 
@@ -41,4 +46,25 @@ testFiles: number, otherFiles: number,
 /**
  * Share (0 to 1) of import weight between the boxes that goes against the order.
  */
-upward: number, };
+upward: number, 
+/**
+ * Parts of the folder that got no box, most important first (at most 40).
+ */
+rest: Array<ScopeRest>, 
+/**
+ * All the parts without a box, those not listed in `rest` included.
+ */
+restParts: number, restFiles: number, restLines: number, 
+/**
+ * Opens every part without a box, by name.
+ */
+restId: string | null, 
+/**
+ * Links between a box and a part listed in `rest`, strongest first.
+ */
+restLinks: Array<ScopeLink>, 
+/**
+ * Program starts, commands and handlers in the repo: the flows that `ScopeBox::flows`
+ * counts.
+ */
+flows: number, };

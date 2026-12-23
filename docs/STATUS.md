@@ -54,6 +54,34 @@ new process 0.26 to 0.35 s once `scope.bin` exists, a deeper folder 60 to 100 ms
 405,768 with typed receivers, Rust paths without `use`, and names from `await import(…)`. Tests:
 `crates/iso-engine/tests/{scope,story,chapters}.rs`.
 
+**Following and ranking (2026-12-22, `docs/ROADMAP.md`):** after an independent review scored the
+app 5 out of 10 for understanding.
+
+- **Calls followed further.** TypeScript local aliases (`const run = fn as T`), `.mjs` files
+  over the declaration files beside them, `const load = () => import(…)` wrappers, Rust method
+  calls on locals (types from constructors, `Arc::clone`, return types, guards, closures passed
+  to generic functions), and Tauri commands from `invoke("name")` to the handler (edge kind
+  `command`). A call whose receiver type is unknown is shown as unknown, not as a call into
+  another package. `EXTRACTOR_VERSION` is 6, so an index rebuilds once. On openclaw, call edges
+  to repo symbols went from 405,768 to 410,493 and a full index takes 48 to 50 s as before. All
+  8 calls the review found wrong or missing are right. `extensions/telegram` now reaches
+  `executeDispatch` in 14 calls where there was no path. Tests: `tests/calls.rs`.
+- **Stories open on what matters.** `runEntryMain` on openclaw shows 9 of its 51 calls at level
+  one and folds 42; no arrow is dashed where 38 were.
+- **Paths, most telling first,** with a trail when nothing is found; they cross command links.
+- **Search by use.** `config` on openclaw leads with `OpenClawConfig`; tests and fixtures come
+  last; several words match across name and path; `Engine.index` finds the method. Tests:
+  `tests/search.rs`.
+- **File page rebuilt** on the story engine's calls, with the neighbourhood in place of the
+  dependency map and the call flow. On 8 files (156 functions) the page's calls equal each
+  function's story. Detail levels are now List and Cards. Tests: `tests/fileview.rs`.
+- **Map boxes by importance,** the rest as names, links of other kinds dotted, and *Start
+  here* limited to real starts. `scope.bin` now holds entry points and flows (`FORMAT` 2).
+- Timings on openclaw, one CLI process each: a story at depth 3 58 ms, a path search 55 to
+  110 ms, a file view 17 ms, search 95 ms. In the browser the first map takes about 0.24 s once
+  `scope.bin` exists; the first map after indexing is about 0.2 s slower than before because
+  flows are computed first.
+
 ## Distribution
 
 - **Releases:** `.github/workflows/release.yml` builds the app and `iso-cli` for macOS,
@@ -104,7 +132,23 @@ These items from the plan:
 - Live Copilot mode has never run against Copilot.
 - The map, story, path and chapter views were checked in Chromium only, not in the desktop app's
   webviews, and not with a screen reader.
-- Stories cannot follow calls to React `useCallback` constants, calls on interface-typed values
-  past the interface, or modules loaded through a wrapper such as `const load = () => import(…)`.
+- Stories cannot follow calls to React `useCallback` constants or calls on interface-typed
+  values past the interface. A story from a UI function therefore stops at the `Backend`
+  interface and does not reach the command link; paths do cross it.
+- A function value carried in an object field between functions is not followed, nor a loader
+  made by a helper (`createLazyPromise(() => import(…))`). On openclaw this is where the trail
+  from a channel to `runReplyAgent` still stops, at
+  `src/auto-reply/reply/dispatch-from-config.execute.ts:171` and
+  `get-reply-run-execute.ts:693`.
+- Handlers registered and looked up by a string key are not linked. Tauri `invoke` wrappers
+  written as `function` declarations are not recognised, only arrow or function-expression
+  constants.
+- Callers from other files on the file page come from the index's edges, not from stories, so
+  a call only a story resolves (a factory-returned method in another file) is not listed there.
+- *Start here* no longer lists an exported function nothing calls when other code uses its
+  file, so a handler registered through a table can be missing from it.
+- The story score was tuned on openclaw. Parts drawn on the map on request are remembered
+  only until the app closes. The command link on the map was checked on this repo only.
 - Data flow shows declared parameter and return types, not values traced through the code.
-- `app/ui/scripts/demo-video-git.mjs` still expects the old default Compare view.
+- `app/ui/scripts/demo-video-git.mjs` still expects the old default Compare view. The demo and
+  screenshot scripts were updated for the new file page but not rerun.

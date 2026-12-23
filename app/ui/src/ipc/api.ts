@@ -159,7 +159,8 @@ export interface Backend {
   getModuleMap(): Promise<ModuleMap>;
   /** The last architecture overview, or null. Never calls a model. */
   getArchitecture(): Promise<Architecture | null>;
-  getScope(path: string): Promise<ScopeView>;
+  /** `show`: parts of the folder to draw as boxes though the map would only name them. */
+  getScope(path: string, show?: string[]): Promise<ScopeView>;
   getScopeLink(path: string, from: string, to: string): Promise<LinkEvidence[]>;
   getEntryPoints(path: string, limit?: number): Promise<EntryPoint[]>;
   getStory(path: string, unit: string, depth?: number): Promise<Story>;
@@ -236,7 +237,7 @@ async function createTauriBackend(): Promise<Backend> {
     getImpact: (symbol, transitive) => call("get_impact", { symbol, transitive }),
     getModuleMap: () => call("get_module_map"),
     getArchitecture: () => call("get_architecture"),
-    getScope: (path) => call("get_scope", { path }),
+    getScope: (path, show) => call("get_scope", { path, show: show?.length ? show : null }),
     getScopeLink: (path, from, to) => call("get_scope_link", { path, from, to }),
     getEntryPoints: (path, limit) => call("get_entry_points", { path, limit: limit ?? null }),
     getStory: (path, unit, depth) => call("get_story", { path, unit, depth: depth ?? null }),
@@ -326,7 +327,7 @@ function createHttpBackend(): Backend {
     getFlow: (path, unit) => call("get_flow", { path, unit }),
     getSource: (path, start, end) => call("get_source", { path, start: start ?? null, end: end ?? null }),
     getArchitecture: () => call("get_architecture"),
-    getScope: (path) => call("get_scope", { path }),
+    getScope: (path, show) => call("get_scope", { path, show: show?.length ? show : null }),
     getScopeLink: (path, from, to) => call("get_scope_link", { path, from, to }),
     getEntryPoints: (path, limit) => call("get_entry_points", { path, limit: limit ?? null }),
     getStory: (path, unit, depth) => call("get_story", { path, unit, depth: depth ?? null }),
@@ -445,7 +446,7 @@ export const api = {
   getImpact: async (symbol: string, transitive: boolean) => (await backend()).getImpact(symbol, transitive),
   getModuleMap: async () => (await backend()).getModuleMap(),
   getArchitecture: async () => (await backend()).getArchitecture(),
-  getScope: async (path: string) => (await backend()).getScope(path),
+  getScope: async (path: string, show?: string[]) => (await backend()).getScope(path, show),
   getScopeLink: async (path: string, from: string, to: string) => (await backend()).getScopeLink(path, from, to),
   getEntryPoints: async (path: string, limit?: number) => (await backend()).getEntryPoints(path, limit),
   getStory: async (path: string, unit: string, depth?: number) => (await backend()).getStory(path, unit, depth),
@@ -502,7 +503,6 @@ for (const k of Object.keys(api) as (keyof typeof api)[]) {
 
 // ---------- caches for data that does not change while a file's content hash is the same ----------
 const sourceCache = new Map<string, Promise<SourceSlice>>();
-const flowCache = new Map<string, Promise<FlowUnit>>();
 
 /** get_source, memoized per path and range until `invalidate(path)`. */
 export function cachedSource(path: string, start?: number, end?: number): Promise<SourceSlice> {
@@ -516,19 +516,6 @@ export function cachedSource(path: string, start?: number, end?: number): Promis
   return p;
 }
 
-export function cachedFlow(path: string, unit: string): Promise<FlowUnit> {
-  const k = `${path}\u0000${unit}`;
-  let p = flowCache.get(k);
-  if (!p) {
-    p = api.getFlow(path, unit);
-    p.catch(() => flowCache.delete(k));
-    flowCache.set(k, p);
-  }
-  return p;
-}
-
 export function invalidate(path?: string) {
-  for (const c of [sourceCache, flowCache] as Map<string, unknown>[]) {
-    for (const k of [...c.keys()]) if (!path || k.startsWith(path + "\u0000")) c.delete(k);
-  }
+  for (const k of [...sourceCache.keys()]) if (!path || k.startsWith(path + "\u0000")) sourceCache.delete(k);
 }

@@ -99,7 +99,8 @@ ipc! {
         pub lines: Vec<u32>,
     }
 
-    /// Returned by `get_file_view`: everything the reading list and the dependency map need.
+    /// Returned by `get_file_view`: the function cards of one file and its neighbourhood (what
+    /// it is for, who uses it, what it depends on, and the calls between its functions).
     pub struct FileView {
         pub path: String,
         pub name: String,
@@ -111,6 +112,14 @@ ipc! {
         pub content_hash: String,
         /// Number of layers (max level + 1); 0 when there are no functions.
         pub layers: u32,
+        /// What the file says it is for: its own doc comment or first comment. Never a model's.
+        pub purpose: Option<FilePurpose>,
+        /// What other files of the repo use from this one.
+        pub used_by: FileUses,
+        /// What this file leans on, by folder: repo code first, then packages.
+        pub depends_on: Vec<DepGroup>,
+        /// Calls between this file's functions, as the story of each function has them.
+        pub links: Vec<FnLink>,
         pub functions: Vec<FnCard>,
         pub types: Vec<TypeDecl>,
         pub modules: Vec<ImportModule>,
@@ -133,6 +142,122 @@ ipc! {
     pub struct LineRange {
         pub start: u32,
         pub end: u32,
+    }
+
+    /// The first paragraph of a file's own comment.
+    pub struct FilePurpose {
+        pub text: String,
+        /// A doc comment for the file (`//!`, a module docstring, a package comment), or only
+        /// the first comment in it.
+        pub doc: bool,
+        pub start: u32,
+        pub end: u32,
+    }
+
+    /// A call from one function card to another in the same file. These are the calls the
+    /// story of `from` shows one level deep, so the file page and the story agree.
+    pub struct FnLink {
+        pub from: String,
+        pub to: String,
+        /// Line of the first such call.
+        pub line: u32,
+        /// Calls of `to` from `from`.
+        pub count: u32,
+        pub confidence: Confidence,
+        /// The unit inside `from` that makes the call, when it is not the card's own
+        /// (`makeController.start`).
+        pub via: Option<String>,
+    }
+
+    /// One function's calls, counted as its story counts them one level deep. Possible calls
+    /// read from the source, not a recorded run.
+    pub struct CallCounts {
+        /// Functions of this file it calls.
+        pub here: u32,
+        /// Functions of other files it calls.
+        pub elsewhere: u32,
+        /// Calls into packages.
+        pub external: u32,
+        /// Calls whose target the index does not know.
+        pub unknown: u32,
+        /// Calls left out: built-ins and methods of standard types.
+        pub hidden: u32,
+        /// The story stopped at its size limit.
+        pub truncated: bool,
+    }
+
+    /// Who uses a file. Tests are counted apart, and come last in every list.
+    pub struct FileUses {
+        /// Files that use something from this one, tests not counted.
+        pub files: u32,
+        pub test_files: u32,
+        /// Used symbols, most used first, then exports with no use found.
+        pub symbols: Vec<SymbolUse>,
+        /// Symbols past the limit of the list.
+        pub more: u32,
+        /// Imports of the file itself: a namespace import, a module declaration, a re-export.
+        pub whole: Option<SymbolUse>,
+    }
+
+    pub struct SymbolUse {
+        /// Qualified name in this file; empty for the file itself.
+        pub name: String,
+        pub kind: Option<SymbolKind>,
+        /// Where it is declared.
+        pub line: u32,
+        pub exported: bool,
+        /// Files that use it, tests not counted.
+        pub files: u32,
+        pub test_files: u32,
+        /// Functions in other files that call it, tests included.
+        pub callers: u32,
+        /// By folder: code first, then tests, most files first.
+        pub groups: Vec<UseGroup>,
+        /// Folders past the limit of the list, and the files in them.
+        pub more_groups: u32,
+        pub more_files: u32,
+    }
+
+    pub struct UseGroup {
+        pub folder: String,
+        pub test: bool,
+        pub files: u32,
+        /// One use per file, at most a few; `files` counts them all.
+        pub refs: Vec<UseRef>,
+    }
+
+    /// The line that proves a use.
+    pub struct UseRef {
+        pub path: String,
+        pub line: u32,
+        /// The function that makes the call. `None` for an import.
+        pub by: Option<String>,
+        pub kind: UseKind,
+    }
+
+    /// Files this file depends on, in one folder or from outside the repo.
+    pub struct DepGroup {
+        /// Repo folder; empty for packages and for imports that did not resolve.
+        pub folder: String,
+        pub kind: DepKind,
+        pub items: Vec<DepItem>,
+    }
+
+    pub struct DepItem {
+        /// File name, or the package.
+        pub name: String,
+        /// Repo-relative path, for a file of the repo.
+        pub path: Option<String>,
+        /// What is taken from it: imported names and called functions.
+        pub names: Vec<String>,
+        /// Only types are taken.
+        pub type_only: bool,
+        /// Line in this file of the import, or of the first call when nothing is imported.
+        pub line: u32,
+        /// Calls into it, from the stories of this file's functions.
+        pub calls: u32,
+        /// Nothing of it is imported here: it is reached through a call only.
+        pub by_call: bool,
     }
 
     pub struct FileRef {
@@ -161,14 +286,18 @@ ipc! {
         pub doc: Option<String>,
         /// Longest call path to a leaf within this file. Entry points have the highest level.
         pub level: u32,
-        /// Other cards in this file this one calls (by `name`).
+        /// Other cards in this file this one calls (by `name`), in the order of `FileView.links`.
         pub calls: Vec<String>,
         pub called_by: Vec<String>,
+        /// What its story counts one call deep. `None` when the function has no call flow.
+        pub story: Option<CallCounts>,
+        /// Declared in a test module, or the whole file is a test.
+        pub test: bool,
         /// Imported value names used in the body.
         pub uses: Vec<String>,
         /// Imported names used only in type positions.
         pub type_uses: Vec<String>,
-        /// Callers in other files (heuristic or better).
+        /// Functions in other files that call it, tests included.
         pub external_callers: u32,
         pub summary: Option<Summary>,
         /// Flow unit id for this card (same as `name` for top-level functions).
@@ -814,6 +943,8 @@ ipc! {
         pub crumbs: Vec<ScopeCrumb>,
         /// First sentence of the folder's README or module doc, if any.
         pub doc: Option<String>,
+        /// The file that `doc` was read from.
+        pub doc_from: Option<String>,
         /// Parts of the folder, users first and foundations last (row, then size).
         pub boxes: Vec<ScopeBox>,
         pub links: Vec<ScopeLink>,
@@ -826,6 +957,31 @@ ipc! {
         pub other_files: u32,
         /// Share (0 to 1) of import weight between the boxes that goes against the order.
         pub upward: f32,
+        /// Parts of the folder that got no box, most important first (at most 40).
+        pub rest: Vec<ScopeRest>,
+        /// All the parts without a box, those not listed in `rest` included.
+        pub rest_parts: u32,
+        pub rest_files: u32,
+        pub rest_lines: u32,
+        /// Opens every part without a box, by name.
+        pub rest_id: Option<String>,
+        /// Links between a box and a part listed in `rest`, strongest first.
+        pub rest_links: Vec<ScopeLink>,
+        /// Program starts, commands and handlers in the repo: the flows that `ScopeBox::flows`
+        /// counts.
+        pub flows: u32,
+    }
+
+    /// A part of a folder that the map names but does not draw.
+    pub struct ScopeRest {
+        /// What to ask `get_scope` for (a file: its path).
+        pub id: String,
+        pub name: String,
+        pub kind: ScopeKind,
+        pub files: u32,
+        pub lines: u32,
+        /// Flows that pass it (see `ScopeBox::flows`).
+        pub flows: u32,
     }
 
     pub struct ScopeCrumb {
@@ -845,6 +1001,15 @@ ipc! {
         /// Tests under this part.
         pub test_files: u32,
         pub doc: Option<String>,
+        /// The file that `doc` was read from: a README, a module's first comment, a manifest.
+        pub doc_from: Option<String>,
+        /// For a folder: the names of its main parts, most important first (at most 6).
+        pub parts: Vec<String>,
+        /// Flows that pass it: of all the program starts, commands and handlers of the repo,
+        /// those that reach code in here within five calls.
+        pub flows: u32,
+        /// A program starts in it.
+        pub starts: bool,
         /// The functions and types the rest of the repo uses most (at most 5).
         pub key_symbols: Vec<ScopeSymbol>,
         /// For groups: the paths inside (at most 400).
@@ -872,8 +1037,18 @@ ipc! {
         pub imports: u32,
         /// Resolved calls.
         pub calls: u32,
+        /// Links of other kinds than an import or a plain call, such as a command sent to
+        /// another process. Empty for most links.
+        pub other: Vec<ScopeLinkKind>,
         /// Goes against the reading order: from a lower row to a higher one, or in a cycle.
         pub upward: bool,
+    }
+
+    /// How many times one part reaches another in a way that is not an import or a plain call.
+    pub struct ScopeLinkKind {
+        /// The kind as the index names it: `command` for a Tauri command.
+        pub kind: String,
+        pub count: u32,
     }
 
     pub struct ScopeOutside {
@@ -890,6 +1065,8 @@ ipc! {
         /// Imported names, or the called function.
         pub names: Vec<String>,
         pub call: bool,
+        /// For a link that is neither an import nor a plain call: its kind (`command`).
+        pub kind: Option<String>,
     }
 
     /// Returned by `get_entry_points`: where a reader can start.
@@ -902,6 +1079,8 @@ ipc! {
         pub doc: Option<String>,
         /// Folders that a trace of three calls reaches.
         pub reach: u32,
+        /// For kind `used`: callers outside the folder asked about.
+        pub used_by: u32,
     }
 
     // ---------- story: one function's calls across files ----------
@@ -939,12 +1118,16 @@ ipc! {
         pub test: bool,
     }
 
-    /// Returned by `find_paths`: how one place reaches another, shortest first.
+    /// Returned by `find_paths`: how one place reaches another, the most telling paths first.
+    /// Paths through helpers that everything calls come last.
     pub struct PathSearch {
         pub paths: Vec<CallPath>,
         /// Functions visited; the search stops at a limit.
         pub visited: u32,
         pub truncated: bool,
+        /// When no path was found: how far the search got, and where to look.
+        #[serde(default)]
+        pub trail: Option<Trail>,
     }
 
     pub struct CallPath {
@@ -955,7 +1138,46 @@ ipc! {
         pub target: StoryTarget,
         /// Line of the call to this step in the step before it (0 for the first).
         pub call_line: u32,
+        /// `inferred` when the call goes through an interface or a trait.
         pub confidence: Confidence,
+        /// Functions outside tests that call this one, counted over its first 100 calls.
+        #[serde(default)]
+        pub callers: u32,
+    }
+
+    /// Where a search without a result stopped, from both ends.
+    pub struct Trail {
+        /// Functions reached by following calls from the start, and the longest chain of calls.
+        pub forward: u32,
+        pub forward_calls: u32,
+        /// Functions that reach the target. 0 when the target is too large to search from.
+        pub backward: u32,
+        /// Reached functions where the trail can go on unseen, the likeliest first.
+        pub stops: Vec<TrailStop>,
+        /// Functions that reach the target and that nothing known calls.
+        pub roots: Vec<StoryTarget>,
+    }
+
+    pub struct TrailStop {
+        pub target: StoryTarget,
+        /// Calls from the start to here.
+        pub calls: u32,
+        /// Its calls whose target the index does not know.
+        pub unknown: Vec<TrailCall>,
+        /// A function that reaches the target and that this one names without a call the index
+        /// can follow.
+        pub lead: Option<TrailLead>,
+    }
+
+    pub struct TrailCall {
+        pub label: String,
+        pub line: u32,
+    }
+
+    pub struct TrailLead {
+        pub target: StoryTarget,
+        /// Where the stop names it.
+        pub line: u32,
     }
 
     // ---------- change story ----------
@@ -1041,12 +1263,24 @@ pub enum StoryItem {
         target: Option<StoryTarget>,
         /// Package, for external calls; the receiver's type for unknown ones, when known.
         external: Option<String>,
+        /// Set when this is not a direct call: `command` when the callee is reached by its
+        /// name across a process boundary (a Tauri command). Draw it as less certain than a
+        /// call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        via: Option<StoryVia>,
         /// What happens inside the callee.
         children: Vec<StoryItem>,
         /// The callee has calls that are not in `children` (depth or size limit).
         more: bool,
         /// The callee is already open above this call.
         recursive: bool,
+        /// How much the call matters among the calls of its function, 0 to 100: what the
+        /// callee reaches, how many others call it, whether the call leaves the folder, and
+        /// whether the caller waits for it, returns it or ends with it. The views show the
+        /// highest and fold the rest.
+        #[serde(default)]
+        importance: u8,
     },
     Block {
         kind: crate::BlockKind,
@@ -1088,10 +1322,13 @@ ipc_enum! {
     pub enum AiTask { Summaries, Modules, Architecture, Review }
     pub enum AiRequestState { Running, Done, Failed }
     pub enum ScopeKind { Folder, File, Group }
-    pub enum EntryKind { Main, Command, Handler, Export }
+    pub enum EntryKind { Main, Command, Handler, Export, Used }
     pub enum StoryResolution { Repo, External, Unknown }
+    pub enum StoryVia { Command }
     pub enum ChapterKind { Core, Support, Tests, Config, Docs }
     pub enum DiagramKind { Sequence, Dataflow, Architecture }
+    pub enum UseKind { Call, Import, Type }
+    pub enum DepKind { Repo, Package, Unresolved }
 }
 
 #[cfg(all(test, feature = "ts"))]

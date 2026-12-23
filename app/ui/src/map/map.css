@@ -1,5 +1,6 @@
 /* The scope map page. Colors: accent for what a part uses, user (amber) for what uses it, as in
-   the file view's dependency map. Dashes always mean "against the order". */
+   the file view's dependency map. Dashes always mean "against the order"; dots mean a link that
+   is not a call or an import (a command sent to another process). */
 .mpage { flex: 1; min-height: 0; display: flex; flex-direction: column; container: mpage / inline-size; --mside: 324px; }
 @container mpage (max-width: 1000px) { .mbody { --mside: 272px; } }
 
@@ -29,6 +30,7 @@
 .mfoot .k-used { border-color: var(--user); }
 .mfoot .k-up { border-top: 2px dashed var(--muted); }
 .mfoot .k-back { border-top: 2px dashed var(--warn); }
+.mfoot .k-kind { border-top: 2px dotted var(--muted); }
 .mfoot .hint { margin-left: 10px; }
 @container mpage (max-width: 780px) { .mfoot .hint { display: none; } }
 .mstate { margin: auto; padding: 20px; max-width: 460px; display: flex; flex-direction: column; gap: 8px; }
@@ -46,12 +48,18 @@
 .sbox:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; z-index: 3; }
 .sbox .nm { display: flex; align-items: baseline; gap: 7px; font-weight: 600; font-size: 14px; line-height: 20px; white-space: nowrap; }
 .sbox .nm > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sbox .nm > span:first-child:has(+ .inl) { flex: none; }
 .sbox.k-file .nm { font: 600 12.5px/20px var(--font-mono); }
 .sbox .sz { margin-left: auto; font: 11px/14px var(--font-body); color: var(--muted); font-variant-numeric: tabular-nums; }
 .sbox .nm > .sr-only + .more { margin-left: auto; }
 .sbox .more { color: var(--muted); font-weight: 400; }
 .sbox .doc { color: var(--muted); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 12px; line-height: 16px; }
-.sbox .doc.syms { font: 11px/16px var(--font-mono); overflow-wrap: anywhere; }
+.sbox .doc .syms { font: 11px/16px var(--font-mono); overflow-wrap: anywhere; }
+/* Not the authors' words: what the folder holds, or the names used most. The label says which. */
+.sbox .lbl { font-size: 11px; letter-spacing: .01em; opacity: .8; }
+/* In the smallest boxes the sentence stands beside the name. */
+.sbox .nm > .inl { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 400 12px/20px var(--font-body); color: var(--muted); }
+.sbox .nm > .inl + .sz { margin-left: 0; }
 /* Size: a bar along the bottom edge, in proportion to the lines of code. */
 .sbox .track { position: absolute; left: 7px; right: 7px; bottom: 3px; height: 2px; }
 .sbox .track > span { display: block; height: 100%; background: var(--muted); opacity: .55; border-radius: 1px; }
@@ -85,7 +93,11 @@
 .slink.used .hd { fill: var(--user); opacity: 1; }
 .slink.back .ln { stroke: var(--warn); opacity: .85; }
 .slink.back .hd { fill: var(--warn); opacity: 1; }
+.slink.kind .ln { stroke-dasharray: 1 5; stroke-linecap: round; opacity: .8; }
 .slink.quiet .ln, .slink.quiet .hd { opacity: .18; }
+/* The name of a link that is not a call: "commands". */
+.skind { position: absolute; z-index: 2; transform: translate(-50%, -50%); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; font: 500 11px/16px var(--font-body); color: var(--muted); background: var(--bg); white-space: nowrap; cursor: pointer; }
+.skind:hover { color: var(--ink); border-color: var(--muted); }
 
 .scount { position: absolute; z-index: 2; transform: translate(-50%, -50%); border: 1px solid transparent; border-radius: 4px; padding: 0 4px; font: 600 11px/15px var(--font-body); font-variant-numeric: tabular-nums; background: var(--bg); cursor: pointer; }
 .scount.uses, .scount.one { color: var(--accent); }
@@ -100,6 +112,23 @@
 .outs button { border: 0; background: none; padding: 1px 0; font: 12px/18px var(--font-body); color: var(--ink); cursor: pointer; }
 .outs button:hover { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .outs button span { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Parts without a box: named, never drawn as one opaque box. One line until it is opened. */
+.smap-rest { flex: none; display: flex; align-items: baseline; gap: 4px 10px; margin: 0 20px; padding: 6px 0 7px; border-top: 1px dashed var(--line); }
+.smap-rest > p { flex: none; margin: 0; font-size: 12px; }
+.smap-rest > p > span:first-child { color: var(--ink); }
+.rests { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; height: 22px; overflow: hidden; }
+.smap-rest .tog { flex: none; }
+.smap-rest.open { flex-wrap: wrap; max-height: 42%; overflow: hidden auto; scrollbar-width: thin; }
+.smap-rest.open > p { flex: 1 1 60%; }
+.smap-rest.open .rests { order: 3; flex: 1 1 100%; height: auto; overflow: visible; }
+.rests .link-quiet { margin-left: 4px; }
+.rest { display: inline-flex; align-items: baseline; gap: 6px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 12px/18px var(--font-body); cursor: pointer; }
+.rest.k-file .n { font: 11.5px/18px var(--font-mono); }
+.rest .sz { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rest:hover { border-color: var(--muted); }
+.rest[aria-pressed="true"] { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.rest:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* ---------- side panel ---------- */
 .mside { border-left: 1px solid var(--line); background: var(--surface); overflow: hidden auto; scrollbar-width: thin; }
@@ -139,6 +168,12 @@
 .members .search { width: 100%; min-width: 0; padding: 5px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink); font: 13px var(--font-body); }
 .members .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .up-note { padding-left: 9px; border-left: 2px dashed var(--muted); color: var(--muted); font-size: 12.5px; }
+.kind-note { padding-left: 9px; border-left: 2px dotted var(--muted); color: var(--muted); font-size: 12.5px; }
+.mside .link-quiet.src { display: inline; font-size: 11.5px; white-space: nowrap; }
+.undrawn { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; margin: 0 0 5px !important; }
+.undrawn > .caption:first-child { width: 52px; flex: none; }
+.undrawn .iso-chip span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.starts + h3 { margin-top: 12px; }
 .evid-files > li { padding: 7px 0; border-top: 1px solid var(--grid); }
 .place { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 8px; align-items: baseline; width: 100%; border: 0; background: none; padding: 1px 0; text-align: left; cursor: pointer; font-size: 11.5px; line-height: 18px; }
 .place:hover { background: var(--accent-soft); }

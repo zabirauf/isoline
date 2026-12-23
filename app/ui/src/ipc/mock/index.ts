@@ -17,7 +17,6 @@ import type { ChangeReview } from "../bindings/ChangeReview";
 import type { Comparison } from "../bindings/Comparison";
 import type { FileView } from "../bindings/FileView";
 import type { FlowUnit } from "../bindings/FlowUnit";
-import type { FnCard } from "../bindings/FnCard";
 import type { JobsState } from "../bindings/JobsState";
 import type { ModuleInfo } from "../bindings/ModuleInfo";
 import type { ModuleMap } from "../bindings/ModuleMap";
@@ -30,6 +29,7 @@ import type { Language } from "../bindings/Language";
 import type { LangCount } from "../bindings/LangCount";
 import data from "./data/mock.json";
 import { generateModuleMap, generateTree } from "./generate";
+import { withNeighbourhood, type RawFileView, type RawFnCard } from "./fileView";
 import { createMockGit } from "./git";
 import { createMockAiDev } from "./aiDev";
 import { createMockTerm } from "./term";
@@ -43,7 +43,7 @@ export type RawModuleMap = Omit<ModuleMap, "modules"> & { modules: RawModuleInfo
 interface MockFile {
   source: string;
   flows: Record<string, FlowUnit>;
-  view: FileView;
+  view: RawFileView;
 }
 
 const D = data as unknown as {
@@ -172,7 +172,7 @@ export function createMockBackend(): Backend {
     return typeof v === "function" ? (v as () => T)() : v;
   };
 
-  const allCards = (): { path: string; card: FnCard }[] =>
+  const allCards = (): { path: string; card: RawFnCard }[] =>
     Object.entries(files).flatMap(([path, f]) => f.view.functions.map((card) => ({ path, card })));
 
   return {
@@ -183,7 +183,7 @@ export function createMockBackend(): Backend {
         return toRepoSummary({ ...repo, root: path || repo.root });
       }),
     getTree: () => delay(() => clone(tree)),
-    getFileView: (path) => delay(() => clone(fileFor(path).view)),
+    getFileView: (path) => delay(() => clone(withNeighbourhood(fileFor(path).view, fileFor(path).source))),
     getFlow: (path, unit) =>
       delay(() => {
         const u = fileFor(path).flows[unit];
@@ -483,7 +483,7 @@ function generatedFile(node: TreeNode): MockFile {
       `}`,
       ``,
     ].join("\n");
-    const card = (name: string, start: number, end: number, level: number, calls: string[], calledBy: string[], exported: boolean): FnCard => ({
+    const card = (name: string, start: number, end: number, level: number, calls: string[], calledBy: string[], exported: boolean): RawFnCard => ({
       id: (node.path + name).split("").reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(16, "0"),
       name,
       qualifiedName: name,

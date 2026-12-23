@@ -60,8 +60,16 @@ agent's golden files match.
   declarations), with a `type_position` flag. The cards' "Imports used" and "type-only"
   chips and `TypeUse` edges come from it.
 - `SymbolFact.qualified_name` is unique per file and kind: `Class.method`, `outer.inner`.
-- `Confidence { exact, heuristic, inferred }`, `EdgeKind { import, call, typeuse }`,
+- `Confidence { exact, heuristic, inferred }`, `EdgeKind { import, call, typeuse, command }`,
   `Target { symbol, external, unresolved }`, `Edge`.
+- `FileFacts.commands: CommandFact[]`: Tauri command handlers a file defines
+  (`#[tauri::command] fn name`) and command names it sends (`invoke("name")`, also through a
+  local arrow wrapper). A `command` edge joins a sender to the one handler of that name; with
+  no handler, or two, there is no link and the row stays unresolved with
+  `to_external = "tauri\0name"`, so a handler added later links it. The index `meta` key
+  `command_senders` lists the files to revisit.
+- A JavaScript file wins over the declaration file beside it (`x.mjs` over `x.d.mts`) when an
+  import is resolved; `import type` still gets the declarations.
 - Lines are 1-based everywhere.
 
 ### Call flow
@@ -136,14 +144,14 @@ Payload types are in `crates/iso-core/src/ipc.rs`; TypeScript bindings are gener
 | --- | --- | --- | --- |
 | `open_repo` | `path` | `RepoSummary`; starts background indexing | `index_progress: IndexProgress`, `index_done: RepoSummary` |
 | `get_tree` | | `TreeNode` (root) | |
-| `get_file_view` | `path` | `FileView` | |
-| `get_flow` | `path`, `unit` | `FlowUnit` | |
+| `get_file_view` | `path` | `FileView` | Cards plus the file's neighbourhood: `purpose` (its own comment and facts from the code), `used_by` (each used symbol, by folder, code before tests), `links` (calls between its functions) and `depends_on`. Call counts and `links` are the story engine's calls. |
+| `get_flow` | `path`, `unit` | `FlowUnit` | Kept for the CLI (`iso-cli flow`); the UI draws a function's calls with `get_story`. |
 | `get_source` | `path`, `start?`, `end?` | `SourceSlice` | |
 | `get_impact` | `symbol` (hex id), `transitive` | `Impact` | |
 | `get_module_map` | | `ModuleMap` | |
 | `get_tree_packed` | | `TreePacked` | The tree of `get_tree` in parallel arrays (a sixth of the size); the UI loads this one. |
 | `get_architecture` | | `Architecture \| null` | The last repo pass: overview, layers and major flows. Never calls a model. |
-| `search` | `query`, `limit?` | `SearchHit[]` | |
+| `search` | `query`, `limit?` | `SearchHit[]` | Up to four words, matched across name and path. Ranked by how well the name fits, then by use; tests, fixtures, examples and generated code come last. `Owner.method` and `Owner::method` find that method. |
 | `ai_status` / `ai_sign_in` / `ai_sign_out` | | `AiStatus` | |
 | `ai_estimate` | `scope`, `path?` | `AiEstimate` | |
 | `ai_run` | `scope`, `path?`, `budgetUsd` | `AiRunHandle` | `ai_progress: AiProgress`, `summary_ready: { path }`, `ai_job_done: { jobId, stored, failed, costUsd, error }` once per run. Scope `architecture` skips file summaries: cluster and repo passes only. |
@@ -171,11 +179,11 @@ Payload types are in `crates/iso-core/src/ipc.rs`; TypeScript bindings are gener
 | `git_prs` | | `PullRequests` (`available: false` and a `message` without `gh`) | |
 | `compare` | `base`, `head`, `threeDot`, `pr?` | `Comparison` | `packages`: packages that changed files start or stop importing, with how many unchanged files import them. |
 | `compare_file` | `base`, `head`, `path`, `oldPath?` | `FileDiffText` | |
-| `get_scope` | `path` ("" for the repo) | `ScopeView` | One folder as boxes in rows, users on top, with the links between them. Chains of single folders are skipped, so `ScopeView.path` can be deeper than `path`. |
-| `get_scope_link` | `path`, `from`, `to` (box ids) | `LinkEvidence[]` | The imports and calls behind one link. |
-| `get_entry_points` | `path`, `limit?` (12) | `EntryPoint[]` | Where a reader can start, under one folder. |
+| `get_scope` | `path` ("" for the repo), `show?` (part ids) | `ScopeView` | One folder as boxes in rows, users on top, with the links between them. Chains of single folders are skipped, so `ScopeView.path` can be deeper than `path`. With more parts than fit, boxes go to the highest scoring (size, place between the other parts, share of what runs from the entry points); a file where a program starts and anything in `show` always get one. The others are in `rest` (at most 40 names, most important first) with totals, and `rest_links`. `ScopeBox.doc_from` names the file a description came from. |
+| `get_scope_link` | `path`, `from`, `to` (box ids) | `LinkEvidence[]` | The imports and calls behind one link. `LinkEvidence.kind` and `ScopeLink.other` carry links that are neither: `command`, and `cross-language` for a call from one language family into another. |
+| `get_entry_points` | `path`, `limit?` (12) | `EntryPoint[]` | Where a reader can start, under one folder. `EntryKind` `used` marks a public function listed because code outside the folder calls it most, for folders with fewer than three real starts. |
 | `get_story` | `path`, `unit`, `depth?` (2) | `Story` | One function's calls in order, followed across files. The sequence, data-flow and architecture drawings all come from it. |
-| `find_paths` | `from`, `to`, `limit?` (5) | `PathSearch` | How one place reaches another through calls, shortest first. |
+| `find_paths` | `from`, `to`, `limit?` (5) | `PathSearch` | How one place reaches another through calls and commands, the most telling route first: small helpers with many callers are passed through last, and each path has its own end. `PathStep.callers` is set from 15 callers up. With no path, `trail` says how far the search got each way and lists reached functions whose calls it could not follow (`TrailStop`, `TrailCall`, `TrailLead`). |
 | `change_story` | `comparison` (as `compare` returned it) | `ChangeStory` | The change as chapters in reading order. |
 | `diagrams` | | `Diagram[]` | Saved diagrams of this repo. |
 | `diagram_save` / `diagram_delete` | `diagram` / `id` | `Diagram[]` | The list after the change. |
@@ -193,7 +201,11 @@ extractors. `compare_file` takes the resolved `Comparison.base.sha` and `head.sh
 None of the map, story, path and chapter commands calls a model: every box and arrow comes from
 the index. What a view leaves out (tests, built-ins, calls with no known target) is counted in
 its payload, and the UI shows the count. A story lists *possible* calls read from the source, not
-a recorded run. `Diagram.state` is the UI's own JSON (depth, grouping, folds, names, notes); the
+a recorded run. Each `StoryItem` call has an `importance` of 0 to 100, scored when the story is
+told (what the callee reaches, how far away it is, awaited, returned, last hand-off, against
+being a small helper with many callers); the UI shows the highest and folds the rest. Its
+`confidence` is `inferred` when the call goes through an interface or a trait, and `via` is
+`command` when the callee is reached by name across a process boundary. `Diagram.state` is the UI's own JSON (depth, grouping, folds, names, notes); the
 engine stores it without reading it, in `diagrams.json` next to the repo's index. The design
 behind these commands is in `docs/DESIGN.md`.
 

@@ -9,13 +9,15 @@ import { chooseView, guardText, isStep, layoutSequence, rowsIn, sequence, wrapNa
 import { architecture, CALLER, dataFlow, dataLines, joinData, seenCalls, typesIn } from "./storyGraph";
 import { graphMermaid, mermaidLabel, mermaidText, sequenceMermaid } from "./storyMermaid";
 import { foldedMiddle, pathWords, placesFor } from "./storyPaths";
+import { mainCalls, rankOf, SHOWN, STRONG } from "./storyPick";
+import { DASH } from "../story/paint";
 import { storyMock } from "../ipc/mock/story";
 
 const fn = (id: string, o: Partial<StoryTarget> = {}): StoryTarget => {
   const [path, name] = id.split("#");
   return { symbol: id, path, name, owner: null, start: 1, end: 9, exported: true, doc: null, params: [], returns: null, test: false, ...o };
 };
-const base = { line: 1, awaited: false, confidence: "exact" as const, external: null, more: false, recursive: false, id: "" };
+const base = { line: 1, awaited: false, confidence: "exact" as const, external: null, more: false, recursive: false, id: "", importance: 50 };
 type CallItem = Extract<StoryItem, { t: "call" }>;
 const call = (id: string, children: StoryItem[] = [], o: Partial<CallItem> = {}, t: Partial<StoryTarget> = {}): CallItem => ({ t: "call", ...base, label: id.split("#")[1], resolution: "repo", target: fn(id, t), children, ...o });
 const pkg = (name: string, f: string): CallItem => ({ t: "call", ...base, label: f, resolution: "external", target: null, external: name, children: [] });
@@ -58,6 +60,9 @@ describe("wording", () => {
     expect(lastName("a::b::Engine.open")).toBe("open");
     const p = (name: string, typeText: string | null = null) => ({ name, typeText, default: null, rest: false, optional: false });
     expect(callText({ target: fn("x.rs#Engine.open", { params: [p("&self"), p("path")] }), item: call("x.rs#o") })).toBe("open(path)");
+    expect(callText({ target: fn("x.rs#Engine.open", { owner: "Engine", params: [p("path")] }), item: call("x.rs#o") })).toBe("Engine::open(path)");
+    expect(callText({ target: fn("x.rs#tests.Engine.new", { owner: "tests.Engine" }), item: call("x.rs#o") })).toBe("Engine::new()");
+    expect(callText({ target: fn("x.ts#Store.save", { owner: "Store" }), item: call("x.ts#o") })).toBe("save()");
     expect(paramText(fn("x#y", { params: ["alpha", "beta", "gamma"].map((n) => p(n)) }), 13)).toBe("alpha, …");
     expect(paramText(fn("x#y", { params: [p("{ aaaaaaaaa, bbbbbbbb }")] }))).toBe("{…}");
   });
@@ -89,11 +94,14 @@ describe("what real repos look like", () => {
     expect(cleanLabel("st.query_row([path], file_row(a, b)).optional")).toBe("st.query_row().optional");
     expect(cleanLabel("a::b")).toBe("a::b");
   });
-  it("tells a call matched by import from a method matched by its name alone", () => {
+  it("keeps doubt for calls through an interface or a trait: an import or a typed receiver is sure", () => {
     const m = (label: string, confidence: CallItem["confidence"]) => matchOf({ target: fn("x.ts#f"), item: call("x.ts#f", [], { label, confidence }) } as unknown as SCall);
-    expect([m("f", "exact"), m("f", "heuristic"), m("iso::f", "heuristic"), m("x.f", "heuristic"), m("f", "inferred")]).toEqual(["exact", "import", "import", "name", "name"]);
-    const s = draw(story([call("b.ts#x", [], { confidence: "heuristic" }), call("c.ts#y", [], { confidence: "heuristic", label: "c.y" })]));
-    expect(s.counts).toMatchObject({ imported: 1, likely: 1 });
+    expect([m("f", "exact"), m("f", "heuristic"), m("iso::f", "heuristic"), m("x.f", "heuristic"), m("x.f", "inferred")]).toEqual(["exact", "import", "import", "import", "name"]);
+    const s = draw(story([call("b.ts#x", [], { confidence: "heuristic" }), call("c.ts#y", [], { confidence: "heuristic", label: "c.y" }), call("d.ts#T.z", [], { confidence: "inferred", label: "t.z" })]));
+    expect(s.counts).toMatchObject({ likely: 1 });
+    // Only the doubtful one is dashed, and says so.
+    expect(s.rows.filter((r) => r.k === "call").map((r) => DASH[r.match])).toEqual([undefined, undefined, "6 3"]);
+    expect(sequenceMermaid(s, (id) => id)).toContain("z() (likely)");
   });
   it("puts Rust's ? on the call it belongs to, and folds across it", () => {
     const s = draw(rust([rs("b.rs#x"), exit("throw", "b::x(…)"), rs("a/main.rs#p"), exit("throw", "p()"), rs("a/main.rs#q"), exit("throw", 'bail!("no")')]));
@@ -230,6 +238,100 @@ describe("sequence", () => {
     const t = buildTree(story([call("b.ts#x", [], { recursive: true, more: true })]));
     const c = t.byKey.get("b.ts#x~1");
     expect(c?.t === "call" && canOpen(c)).toBe(false);
+  });
+});
+
+describe("what matters first", () => {
+  const scored = (id: string, importance: number, kids: StoryItem[] = [], o: Partial<CallItem> = {}) => call(id, kids, { importance, ...o });
+  // Twelve calls: three strong ones, a hand-off at the end, and trivia between.
+  const long = () =>
+    story([
+      scored("u.ts#argv", 30),
+      scored("u.ts#env", 28),
+      scored("cli/update.ts#tryUpdate", 88),
+      scored("u.ts#root", 27),
+      scored("u.ts#marker", 35),
+      scored("infra/guard.ts#assertRuntime", 72),
+      block("cond", "if", "(bad)", [scored("u.ts#warn", 31)]),
+      scored("u.ts#argv", 46),
+      { ...lost("watchParent"), importance: 14 },
+      scored("u.ts#trace", 40),
+      scored("u.ts#profile", 44),
+      scored("a/main.ts#runMain", 78),
+    ]);
+  const pick = (s: Story) => mainCalls(buildTree(s));
+  it("shows every call of a short function", () => {
+    const s = story([scored("b.ts#x", 10), scored("c.ts#y", 90), lost("z")]);
+    expect(pick(s).size).toBe(3);
+    expect(kinds(draw(s, { main: pick(s), foldSteps: false }))).toEqual(["entry start()", "call x()", "call y()", "lost z()"]);
+  });
+  it("keeps the strongest callees of a long one, never fewer than five, each once", () => {
+    const main = pick(long());
+    // Three score 55 or more; the two next best fill up to five. `argv` counts once, at its stronger call.
+    expect([...main].sort()).toEqual(["a/main.ts#runMain~1", "cli/update.ts#tryUpdate~1", "infra/guard.ts#assertRuntime~1", "u.ts#argv~2", "u.ts#profile~1"]);
+    expect(STRONG).toBe(55);
+  });
+  it("never shows more than nine at the start, and six inside", () => {
+    const many = (n: number, at: string) => Array.from({ length: n }, (_, i) => scored(`${at}/f${i}.ts#f${i}`, 90 - i));
+    const s = story([...many(14, "x"), scored("deep.ts#deep", 99, many(11, "y"))]);
+    const main = pick(s);
+    const top = [...main].filter((k) => !k.includes(SEP));
+    expect(top.length).toBe(SHOWN.start.max);
+    expect(top).toContain("deep.ts#deep~1");
+    expect([...main].filter((k) => k.includes(SEP)).length).toBe(SHOWN.inside.max);
+  });
+  it("counts a package that reaches files or the network for more", () => {
+    const t = buildTree(story([{ ...pkg("node:fs", "readFile"), importance: 38 }, { ...pkg("lodash", "merge"), importance: 38 }]));
+    expect(t.root.children.map((c) => rankOf(c as SCall))).toEqual([58, 38]);
+  });
+  it("folds the rest where it is, in source order, with a count", () => {
+    const s = draw(long(), { main: pick(long()) });
+    expect(kinds(s)).toEqual(["entry start()", "steps 2 smaller calls", "call tryUpdate()", "steps 2 smaller calls", "call assertRuntime()", "steps 1 smaller call", "call argv()", "steps 2 smaller calls", "call profile()", "self runMain()"]);
+    expect(s.rows[1].sub).toBe("argv, env");
+    // Nothing is hidden without being counted: 12 calls, 7 of them in folds.
+    expect(s.counts).toMatchObject({ shown: 12, folded: 7, smaller: 7, unknown: 1 });
+  });
+  it("draws a call that matters also when it stays inside its file or has no known target", () => {
+    const s = story([...Array.from({ length: 9 }, (_, i) => scored(`u.ts#f${i}`, 20 + i)), { ...lost("handlers.run"), importance: 70 }, scored("a/main.ts#inner", 80)]);
+    const rows = kinds(draw(s, { main: pick(s) }));
+    expect(rows).toContain("lost handlers.run()");
+    expect(rows).toContain("self inner()");
+  });
+  it("opens a fold on a click, and shows everything when asked", () => {
+    const main = pick(long());
+    const open = draw(long(), { main, choices: choose({ open: { [`${RUN}u.ts#argv~1`]: true } }) });
+    expect(kinds(open).slice(0, 4)).toEqual(["entry start()", "call argv()", "call env()", "call tryUpdate()"]);
+    const all = draw(long(), { main: null, foldSteps: false });
+    expect(all.rows.filter((r) => r.k === "call" || r.k === "self" || r.k === "lost").length).toBe(12);
+    expect(all.counts.smaller).toBe(0);
+  });
+  it("does not open what is inside a smaller call until asked", () => {
+    const s = story([...Array.from({ length: 9 }, (_, i) => scored(`u${i}.ts#f${i}`, 60 + i)), scored("small.ts#small", 10, [scored("in.ts#inside", 90)])]);
+    const main = pick(s);
+    const open = draw(s, { main, levels: 3, choices: choose({ open: { [`${RUN}small.ts#small~1`]: true } }) });
+    expect(kinds(open).slice(-1)).toEqual(["call small()"]);
+    expect(open.parts).not.toContain("fi:in.ts");
+  });
+  it("uses the same selection for the data flow and the architecture, and counts what is left out", () => {
+    const tree = buildTree(long());
+    const left = { smaller: 0 };
+    const seen = seenCalls(tree, NO_CHOICES, FILES, 2, false, mainCalls(tree), left);
+    expect(seen.map((x) => x.call.target!.name)).toEqual(["tryUpdate", "assertRuntime", "argv", "profile", "runMain"]);
+    expect(left.smaller).toBe(7);
+    expect(seenCalls(tree, NO_CHOICES, FILES, 2).length).toBe(12);
+    // A call the reader wrote a note on is drawn, however small.
+    expect(seenCalls(tree, choose({ notes: { "u.ts#env~1": "why" } }), FILES, 2, false, mainCalls(tree)).length).toBe(6);
+  });
+  it("remembers that the reader asked for every call", () => {
+    const c = applyEdit(NO_CHOICES, { t: "all", on: true });
+    expect(decodeChoices(encodeChoices(c))!.all).toBe(true);
+    expect(decodeChoices(JSON.stringify({ v: 1 }))!.all).toBe(false);
+    expect(applyEdit(c, { t: "all", on: true })).toBe(c);
+  });
+  it("gives every call of the mock stories a score", async () => {
+    const st = await storyMock.getStory("src/agents/harness/lifecycle.ts", "runAgentHarnessLifecycleAttempt", 3);
+    const tree = buildTree(st);
+    for (const n of tree.byKey.values()) if (n.t === "call") expect(typeof n.item.importance).toBe("number");
   });
 });
 
@@ -466,6 +568,18 @@ describe("paths", () => {
     // Also when the search did not return it.
     expect(placesFor(mains.slice(0, 1), "cli/Main.rs#main")[0]).toEqual({ id: "cli/Main.rs#main", kind: "symbol", name: "main", path: "cli/Main.rs" });
     expect(placesFor([hit("file", "crates/graph/Cargo.toml", "Cargo.toml")], "crates/graph")[0]).toMatchObject({ id: "crates/graph", kind: "folder" });
+  });
+  it("offer the folder of a path typed in full or half-way, before the files in it", () => {
+    const hit = (path: string) => ({ kind: "file" as const, path, name: path.split("/").pop()!, line: null, symbolKind: null, score: 1 });
+    const files = [hit("extensions/telegram/api.ts"), hit("extensions/telegram/src/bot.ts"), hit("extensions/telegram/src/send.ts")];
+    expect(placesFor(files, "extensions/telegram").map((p) => p.id)).toEqual(["extensions/telegram", "extensions/telegram/api.ts", "extensions/telegram/src/bot.ts", "extensions/telegram/src/send.ts"]);
+    expect(placesFor(files, "extensions/telegram/")[0].id).toBe("extensions/telegram");
+    // A name that is not finished finds the folders it can become, not the ones below them.
+    const cli = [hit("crates/iso-cli/src/main.rs"), hit("crates/iso-cli/src/serve/http.rs"), hit("crates/iso-cli/scripts/run.sh")];
+    expect(placesFor(cli, "crates/iso-cli/s").slice(0, 2).map((p) => p.id).sort()).toEqual(["crates/iso-cli/scripts", "crates/iso-cli/src"]);
+    expect(placesFor(cli, "iso-cli/sr")[0]).toMatchObject({ id: "crates/iso-cli/src", kind: "folder" });
+    // A word alone is a wish for a function: folders stay last.
+    expect(placesFor(cli, "ser").map((p) => p.kind).pop()).toBe("folder");
   });
   it("fold the middle of long ones", () => {
     expect(foldedMiddle(7)).toBeNull();

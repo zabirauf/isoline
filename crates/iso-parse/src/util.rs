@@ -341,18 +341,46 @@ pub struct TypeFacts {
     list: Vec<iso_core::TypeFact>,
     /// Names given a type so far: binding one of them again without a type is recorded too.
     typed: std::collections::HashSet<String>,
+    /// Facts of `list` that only say a name is bound (see [`TypeFacts::var_or_bound`]).
+    loose: std::collections::HashSet<usize>,
 }
 
 impl TypeFacts {
     /// A variable. `ty` is a type, `=expression`, or `None` when nothing is known.
     pub fn var(&mut self, owner: Option<String>, name: &str, ty: Option<String>, at: (u32, u32)) {
         // `=require()` is an import and has its own fact.
-        let ty = ty
-            .filter(|t| t.starts_with('=') || names_a_type(t))
-            .filter(|t| !t.starts_with("=require()"));
+        if ty.as_deref().is_some_and(|t| t.starts_with("=require()")) {
+            return;
+        }
+        let ty = ty.filter(|t| t.starts_with('=') || names_a_type(t));
         if ty.is_none() && !self.typed.contains(name) {
             return;
         }
+        self.push_var(owner, name, ty, at);
+    }
+
+    /// [`TypeFacts::var`] for a name bound by itself (`run` in `(run) => …` or
+    /// `let run = a ? b : c`, not `{ run }`): with nothing known, the fact still says that
+    /// the name is bound here. It is kept when the name is called, so that `(next) => next()`
+    /// is not a call of some function `next` of the file.
+    pub fn var_or_bound(
+        &mut self,
+        owner: Option<String>,
+        name: &str,
+        ty: Option<String>,
+        at: (u32, u32),
+    ) {
+        if ty.as_deref().is_some_and(|t| t.starts_with("=require()")) {
+            return;
+        }
+        let ty = ty.filter(|t| t.starts_with('=') || names_a_type(t));
+        if ty.is_none() && !self.typed.contains(name) {
+            self.loose.insert(self.list.len());
+        }
+        self.push_var(owner, name, ty, at);
+    }
+
+    fn push_var(&mut self, owner: Option<String>, name: &str, ty: Option<String>, at: (u32, u32)) {
         if ty.is_some() && !self.typed.contains(name) {
             self.typed.insert(name.to_string());
         }
@@ -364,6 +392,13 @@ impl TypeFacts {
             line: at.0,
             end: at.1,
         });
+    }
+
+    /// A variable that is known to be bound here to a value nothing is known about. It hides
+    /// what the name means outside (`let run = a; … run = b; run()` is not a call of `a`).
+    pub fn var_unknown(&mut self, owner: Option<String>, name: &str, at: (u32, u32)) {
+        self.typed.insert(name.to_string());
+        self.var(owner, name, None, at);
     }
 
     /// A field, a return type or a base type.
@@ -388,6 +423,35 @@ impl TypeFacts {
         });
     }
 
+    /// What a generic function returns when that is only a type parameter (`T`, `Option<T>`),
+    /// which [`TypeFacts::member`] leaves out because it names no type.
+    pub fn returns_parameter(&mut self, owner: &str, ty: &str, line: u32) {
+        if names_a_type(ty) {
+            return;
+        }
+        self.list.push(iso_core::TypeFact {
+            kind: iso_core::TypeFactKind::Returns,
+            owner: Some(owner.to_string()),
+            name: String::new(),
+            ty: ty.to_string(),
+            line,
+            end: 0,
+        });
+    }
+
+    /// A type parameter of `owner` that its parameter number `index` binds (see
+    /// [`iso_core::TypeFactKind::Generic`]).
+    pub fn generic(&mut self, owner: &str, param: &str, index: usize, ty: &str, line: u32) {
+        self.list.push(iso_core::TypeFact {
+            kind: iso_core::TypeFactKind::Generic,
+            owner: Some(owner.to_string()),
+            name: param.to_string(),
+            ty: format!("{index}:{ty}"),
+            line,
+            end: 0,
+        });
+    }
+
     /// The type of a parameter or variable recorded last under `name`.
     pub fn last_var(&self, name: &str) -> Option<&str> {
         self.list
@@ -399,21 +463,36 @@ impl TypeFacts {
     }
 
     /// The facts worth keeping: variables only when a call, or the type of a kept variable,
-    /// goes through them.
+    /// goes through them. A call goes through its receiver (`x` in `x.run()`), or through the
+    /// variable it calls (`run` in `const run = start; run()`).
     pub fn finish(self, calls: &[iso_core::CallFact]) -> Vec<iso_core::TypeFact> {
         use iso_core::TypeFactKind::Var;
         let mut used: std::collections::HashSet<&str> = calls
             .iter()
-            .filter_map(|c| c.receiver.as_deref())
-            .map(head_name)
+            .map(|c| match c.receiver.as_deref() {
+                Some(r) => head_name(r),
+                None => c.name.as_str(),
+            })
+            .collect();
+        let called: std::collections::HashSet<&str> = calls
+            .iter()
+            .filter(|c| c.receiver.is_none())
+            .map(|c| c.name.as_str())
             .collect();
         let mut keep = vec![false; self.list.len()];
         for (i, t) in self.list.iter().enumerate().rev() {
-            keep[i] = t.kind != Var || t.owner.is_none() || used.contains(t.name.as_str());
+            keep[i] = if self.loose.contains(&i) {
+                t.owner.is_some() && called.contains(t.name.as_str())
+            } else {
+                t.kind != Var || t.owner.is_none() || used.contains(t.name.as_str())
+            };
             if keep[i]
                 && let Some(e) = t.ty.strip_prefix('=')
             {
-                used.insert(head_name(e));
+                // Both sides of `=a ?? b`, and the values closures end with:
+                // `=blocking(|| engine.open())`.
+                used.extend(e.split(" ?? ").map(head_name));
+                used.extend(e.split("|| ").skip(1).map(head_name));
             }
         }
         let mut keep = keep.into_iter();
@@ -424,7 +503,7 @@ impl TypeFacts {
 }
 
 /// The variable an expression starts with: `a` in `(await a.b()).c`.
-fn head_name(e: &str) -> &str {
+pub fn head_name(e: &str) -> &str {
     let mut e = e.trim_start_matches(['(', '&', '*', '!', ' ']);
     for p in ["await ", "mut ", "new "] {
         e = e

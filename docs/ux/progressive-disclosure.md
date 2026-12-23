@@ -1,5 +1,10 @@
 # Progressive disclosure, typed signatures and quiet links
 
+> Superseded in part on 2026-12-22: the file page now has two levels (List and Cards), and the
+> dependency map and call flow described below were replaced by the file's neighbourhood and a
+> link into each function's story. See `docs/DESIGN.md`.
+
+
 Status: spec for implementation. Reviewer: UX. Applies to the file view (`Workbench`, `FunctionCard`, `DepMap`, `CallFlow`, `FileHeader`), the app shell and the repo overview. Binding rules come from `docs/handoff/design-system/project/README.md`. Where this spec changes a design-system rule, it says so in "Design-system changes" at the end.
 
 Evidence: in `openclaw-lifecycle-map-light.png`, the first card's description sits below 6 stat pills, an empty overview placeholder, 4 underlined paths, 2 toolbar rows and a layer chip. The map's text is unreadable because 33 external symbols are fitted in. Most of it is correct; it is shown too early.

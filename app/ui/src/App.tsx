@@ -596,9 +596,14 @@ function Shell() {
                   </span>
                 </>
               ) : justIndexed && progress ? (
-                <>
-                  Indexed {plural(progress.total, "file")} in {fmtMs(num(progress.elapsedMs))}
-                </>
+                // A run that found nothing to read is good news, not "0 files".
+                progress.total === 0 ? (
+                  <span title={`Nothing has changed since the last run. Checked in ${fmtMs(num(progress.elapsedMs))}.`}>Index is up to date</span>
+                ) : (
+                  <>
+                    Indexed {plural(progress.total, "file")} in {fmtMs(num(progress.elapsedMs))}
+                  </>
+                )
               ) : null}
               {jobsRunning && jobs && <> {indexing || justIndexed ? "· " : ""}Jobs · {jobs.running} running</>}
             </span>

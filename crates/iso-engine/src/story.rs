@@ -4,12 +4,17 @@
 //! say nothing are left out (`noise.rs`), and what is left is opened level by level until the
 //! asked depth or the size limit is reached. Small callees are opened first within a level, so
 //! one long function cannot use up the limit alone.
+//!
+//! Every call also gets an importance, 0 to 100, worked out when the story is told from what the
+//! index knows of the callee (`rank.rs`): how much it reaches, how many others call it, whether
+//! the call leaves the folder, and whether the caller waits for it, returns it or ends with it.
+//! The views show the calls that matter and fold the rest in place, with a count.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget};
+use iso_core::ipc::{Story, StoryItem, StoryResolution, StoryTarget, StoryVia};
 use iso_core::{
     BlockKind, CallFact, Confidence, EdgeKind, ExitKind, FileId, FlowItem, FlowTarget,
     FlowTargetKind, FlowUnit, Language, SymbolFact, SymbolId, SymbolKind,
@@ -22,9 +27,13 @@ use crate::calls::{Callee, FileScope, Resolver};
 use crate::edges::ExportTable;
 use crate::noise;
 
+pub(crate) mod rank;
+
 /// Calls in one story.
 const MAX_CALLS: usize = 400;
 const MAX_DEPTH: u32 = 12;
+/// Readers that weigh the callees of a story side by side: the index has four.
+const WEIGHERS: usize = 3;
 
 /// A flow unit: file and unit id.
 type Key = (FileId, String);
@@ -75,6 +84,23 @@ struct Call {
     /// The symbol, and the unit to open, when it has one.
     target: Option<(FileId, String)>,
     external: Option<String>,
+    /// The function gives back what this call gives it.
+    returned: bool,
+    /// Written as an argument of another call.
+    nested: bool,
+    /// Inside `catch` or `finally`: what happens when things went wrong.
+    rescue: bool,
+    /// The last call into the repo: where the function hands over.
+    last: bool,
+    /// Reached by its name across a process boundary.
+    via: Option<StoryVia>,
+}
+
+/// What the index knows of a callee: see `rank.rs`.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    reach: u32,
+    callers: u32,
 }
 
 /// An opened call: its body, and the opened calls in it.
@@ -116,19 +142,58 @@ impl Engine {
         t.tell((row.id, unit), depth)
     }
 
-    /// A symbol as a story shows it. `files` keeps what was read, for the next symbol.
+    /// A symbol as a story shows it, and whether it is a method of an interface or a trait.
+    /// `files` keeps what was read, for the next symbol.
     pub(crate) fn describe(
         &self,
         id: SymbolId,
         files: &mut HashMap<FileId, Option<FileCx>>,
-    ) -> Option<StoryTarget> {
+    ) -> Option<(StoryTarget, bool)> {
         let s = self.index.read(|c| iso_index::symbol_by_id(c, id)).ok()??;
         let cx = files.entry(s.file_id).or_insert_with(|| {
             let row = self.index.read(|c| iso_index::file_by_id(c, s.file_id));
             FileCx::load(self, &row.ok()??).ok()
         });
-        cx.as_ref()?.target(&s.qualified_name)
+        let cx = cx.as_ref()?;
+        let open = s.kind == SymbolKind::Method && cx.is_abstract(&s.qualified_name);
+        Some((cx.target(&s.qualified_name)?, open))
     }
+
+    /// For each function (file and qualified name): its calls whose target the index does not
+    /// know, as its story shows them.
+    pub(crate) fn lost_calls(&self, of: &[(FileId, String)]) -> Vec<Vec<Lost>> {
+        let t = Teller {
+            eng: self,
+            table: ExportTable::lazy(self),
+            files: Default::default(),
+            bodies: Default::default(),
+            foreign: Default::default(),
+        };
+        let lost = |(file, name): &(FileId, String)| {
+            let Some(unit) = t.file(*file).and_then(|f| f.unit_of(name)) else {
+                return Vec::new();
+            };
+            let calls = t.body(&(*file, unit));
+            let calls = calls.calls.iter();
+            calls
+                .filter(|c| c.resolution == StoryResolution::Unknown)
+                .map(|c| Lost {
+                    label: c.label.clone(),
+                    line: c.line,
+                    hands_over: c.awaited || c.returned,
+                })
+                .collect()
+        };
+        crate::indexer::index_pool().install(|| of.par_iter().map(lost).collect())
+    }
+}
+
+/// A call whose target the index does not know.
+pub(crate) struct Lost {
+    pub label: String,
+    pub line: u32,
+    /// The caller waits for it or returns what it gives.
+    pub hands_over: bool,
 }
 
 /// A file of tests, by its path.
@@ -249,6 +314,13 @@ impl FileCx {
             .find(|c| head(&c.callee) == want)
     }
 
+    /// A method of an interface or a trait: which implementation runs is not known.
+    pub(crate) fn is_abstract(&self, name: &str) -> bool {
+        name.rsplit_once('.')
+            .and_then(|(owner, _)| self.scope.symbol(owner))
+            .is_some_and(|o| matches!(o.kind, SymbolKind::Interface | SymbolKind::Trait))
+    }
+
     fn target(&self, name: &str) -> Option<StoryTarget> {
         let s = self.scope.symbol(name);
         let unit = self.units.get(name);
@@ -339,6 +411,7 @@ impl Teller<'_> {
                     table: &self.table,
                 },
                 body: &mut body,
+                rescue: 0,
             };
             let mut items = w.items(&unit.tree, true);
             if w.body.calls.is_empty() {
@@ -346,6 +419,11 @@ impl Teller<'_> {
                 items.retain(throws);
             }
             body.items = items;
+            // Where the function hands over: its last call into the repo that is not clean-up.
+            let hands_over = |c: &&mut Call| !c.rescue && !c.nested && c.target.is_some();
+            if let Some(c) = body.calls.iter_mut().rev().find(hands_over) {
+                c.last = true;
+            }
         }
         let body = Arc::new(body);
         self.bodies
@@ -427,10 +505,45 @@ impl Teller<'_> {
             hidden: nodes.iter().map(|n| n.body.hidden).sum(),
             truncated,
         };
-        let mut seen = HashMap::new();
+        let told = self.targets(&nodes);
         let body = Arc::clone(&nodes[0].body);
-        story.items = self.render(&nodes, 0, &body.items, "", &mut story, &mut seen);
+        story.items = self.render(&nodes, 0, &body.items, "", &mut story, &told);
         Ok(story)
+    }
+
+    /// Every function the story calls, as it is shown, with what the index knows of it.
+    fn targets(&self, nodes: &[Node]) -> HashMap<Key, Option<(StoryTarget, Weight)>> {
+        let mut told: HashMap<Key, Option<(StoryTarget, Weight)>> = HashMap::new();
+        for n in nodes {
+            for t in n.body.calls.iter().take(MAX_CALLS).flat_map(|c| &c.target) {
+                if !told.contains_key(t) {
+                    let target = self.file(t.0).and_then(|f| f.target(&t.1));
+                    told.insert(t.clone(), target.map(|t| (t, Weight::default())));
+                }
+            }
+        }
+        // A few readers side by side, each with a share of the functions: what one callee
+        // reaches the next one often reaches too, so a share is weighed by one reader. A failed
+        // read leaves the weights at nothing: the story is still told, unranked.
+        let mut all: Vec<&mut (StoryTarget, Weight)> = told.values_mut().flatten().collect();
+        all.sort_unstable_by(|a, b| (&a.0.path, a.0.start).cmp(&(&b.0.path, b.0.start)));
+        let share = all.len().div_ceil(WEIGHERS).max(1);
+        crate::indexer::index_pool().install(|| {
+            all.par_chunks_mut(share).for_each(|part| {
+                let weighed = self.eng.index.read(|c| {
+                    let mut w = rank::Weigher::new(c);
+                    for (t, weight) in part.iter_mut().map(|x| &mut **x) {
+                        *weight = Weight {
+                            reach: w.reach(t.symbol)?,
+                            callers: w.callers(t.symbol)?,
+                        };
+                    }
+                    Ok(())
+                });
+                weighed.ok();
+            })
+        });
+        told
     }
 
     fn render(
@@ -440,7 +553,7 @@ impl Teller<'_> {
         items: &[Piece],
         prefix: &str,
         story: &mut Story,
-        seen: &mut HashMap<(FileId, String), Option<StoryTarget>>,
+        told: &HashMap<Key, Option<(StoryTarget, Weight)>>,
     ) -> Vec<StoryItem> {
         let mut out: Vec<StoryItem> = Vec::with_capacity(items.len());
         for p in items {
@@ -454,16 +567,16 @@ impl Teller<'_> {
                         StoryResolution::External => story.external += 1,
                         StoryResolution::Unknown => story.unknown += 1,
                     }
-                    let target = c.target.as_ref().and_then(|t| {
-                        seen.entry(t.clone())
-                            .or_insert_with(|| self.file(t.0).and_then(|f| f.target(&t.1)))
-                            .clone()
-                    });
+                    let known = c.target.as_ref().and_then(|t| told.get(t)?.as_ref());
+                    let from = self.file(nodes[n].key.0);
+                    let from = from.as_ref().map_or("", |f| f.scope.path.as_str());
+                    let importance = importance(c, from, known);
+                    let target = known.map(|k| k.0.clone());
                     let children = match nodes[n].open.get(i) {
                         Some(&k) => {
                             let body = Arc::clone(&nodes[k].body);
                             let prefix = format!("{id}.");
-                            self.render(nodes, k, &body.items, &prefix, story, seen)
+                            self.render(nodes, k, &body.items, &prefix, story, told)
                         }
                         None => Vec::new(),
                     };
@@ -481,9 +594,11 @@ impl Teller<'_> {
                         confidence: c.confidence,
                         target,
                         external: c.external.clone(),
+                        via: c.via,
                         children,
                         more: nodes[n].more[*i],
                         recursive,
+                        importance,
                     });
                 }
                 Piece::Block {
@@ -493,7 +608,7 @@ impl Teller<'_> {
                     line,
                     children,
                 } => {
-                    let children = self.render(nodes, n, children, &format!("{id}."), story, seen);
+                    let children = self.render(nodes, n, children, &format!("{id}."), story, told);
                     if !children.is_empty() {
                         out.push(StoryItem::Block {
                             kind: *kind,
@@ -515,6 +630,63 @@ impl Teller<'_> {
     }
 }
 
+/// The first two folders of a path: `src/cli`, `extensions/telegram`.
+fn area(path: &str) -> &str {
+    let dirs = path.rsplit_once('/').map_or("", |x| x.0);
+    match dirs.match_indices('/').nth(1) {
+        Some((i, _)) => &dirs[..i],
+        None => dirs,
+    }
+}
+
+/// How much a call matters in the function it is written in, 0 to 100. `from` is the caller's
+/// file. Only the order among the calls of one function is used: the views show the highest and
+/// fold the rest.
+///
+/// A callee counts for what it reaches (most of the score), a little for its length, and for how
+/// far from the caller it lives. A helper everybody calls loses points. Waiting for a call,
+/// returning its result or ending with it adds; being an argument of another call, or part of
+/// clean-up after an error, takes away.
+fn importance(c: &Call, from: &str, to: Option<&(StoryTarget, Weight)>) -> u8 {
+    let mut s = match (c.resolution, to) {
+        (StoryResolution::Repo, Some((t, w))) => {
+            let lines = t.end.saturating_sub(t.start) + 1;
+            let reach = 40.0 * (w.reach as f32 / rank::REACH_CAP as f32).sqrt();
+            let size = 8.0 * ((1.0 + lines as f32).ln() / 121f32.ln()).min(1.0);
+            let far = if t.path == from {
+                0.0
+            } else if area(&t.path) != area(from) {
+                12.0
+            } else if t.path.rsplit_once('/').map(|x| x.0) != from.rsplit_once('/').map(|x| x.0) {
+                8.0
+            } else {
+                4.0
+            };
+            20.0 + reach + size + far - 22.0 * rank::helper(w.callers, lines, w.reach)
+        }
+        (StoryResolution::Repo, None) => 20.0,
+        // A package: it leaves the repo, and what it reaches is not known.
+        (StoryResolution::External, _) => 30.0,
+        (StoryResolution::Unknown, _) => 14.0,
+    };
+    if c.awaited {
+        s += 8.0;
+    }
+    if c.returned {
+        s += 10.0;
+    }
+    if c.last {
+        s += 12.0;
+    }
+    if c.nested {
+        s -= 8.0;
+    }
+    if c.rescue {
+        s -= 10.0;
+    }
+    s.round().clamp(0.0, 100.0) as u8
+}
+
 /// The unit is this node or one above it.
 fn is_open(nodes: &[Node], n: usize, key: &Key) -> bool {
     std::iter::successors(Some(n), |&n| nodes[n].parent).any(|n| &nodes[n].key == key)
@@ -528,6 +700,67 @@ fn throws(p: &Piece) -> bool {
     }
 }
 
+/// One call of a unit, as its story has it.
+pub(crate) struct ToldCall {
+    pub line: u32,
+    pub confidence: Confidence,
+    /// The function reached, when it is in the repo.
+    pub target: Option<(FileId, String)>,
+}
+
+/// One flow unit's calls as its story has them, before any callee is opened.
+pub(crate) struct ToldUnit {
+    pub unit: String,
+    pub owner: String,
+    pub calls: Vec<ToldCall>,
+    pub external: u32,
+    pub unknown: u32,
+    pub hidden: u32,
+    pub truncated: bool,
+}
+
+impl Engine {
+    /// Every flow unit of a file as a story tells it, one call deep, with one teller for the
+    /// whole file. The file page is built on these, so it cannot disagree with a story.
+    pub(crate) fn told_units(&self, file: FileId) -> Vec<ToldUnit> {
+        let t = Teller {
+            eng: self,
+            table: ExportTable::lazy(self),
+            files: Default::default(),
+            bodies: Default::default(),
+            foreign: Default::default(),
+        };
+        let Some(cx) = t.file(file) else {
+            return Vec::new();
+        };
+        let mut units: Vec<&FlowUnit> = cx.units.values().collect();
+        units.sort_by_key(|u| (u.start, u.id.as_str()));
+        units
+            .into_iter()
+            .map(|u| {
+                let body = t.body(&(file, u.id.clone()));
+                let shown = || body.calls.iter().take(MAX_CALLS);
+                let count = |r| shown().filter(|c| c.resolution == r).count() as u32;
+                ToldUnit {
+                    unit: u.id.clone(),
+                    owner: u.owner.clone(),
+                    calls: shown()
+                        .map(|c| ToldCall {
+                            line: c.line,
+                            confidence: c.confidence,
+                            target: c.target.clone(),
+                        })
+                        .collect(),
+                    external: count(StoryResolution::External),
+                    unknown: count(StoryResolution::Unknown),
+                    hidden: body.hidden,
+                    truncated: body.calls.len() > MAX_CALLS,
+                }
+            })
+            .collect()
+    }
+}
+
 /// Turns one unit's flow items into the pieces a story shows.
 struct Walk<'a, 'b> {
     t: &'a Teller<'a>,
@@ -535,6 +768,8 @@ struct Walk<'a, 'b> {
     unit: &'a FlowUnit,
     r: Resolver<'a>,
     body: &'b mut Body,
+    /// `catch` and `finally` blocks around what is walked.
+    rescue: u32,
 }
 
 impl Walk<'_, '_> {
@@ -542,6 +777,8 @@ impl Walk<'_, '_> {
         let mut out = Vec::new();
         // The condition of an `if` that was left out, for the `else` after it.
         let mut skipped: Option<String> = None;
+        // Calls written directly in this list since the last statement that ended.
+        let mut direct: Vec<usize> = Vec::new();
         for it in items {
             let was = skipped.take();
             match it {
@@ -550,10 +787,14 @@ impl Walk<'_, '_> {
                     target,
                     line,
                     awaited,
+                    arg_of,
                     inner,
                     ..
                 } => {
-                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty();
+                    // `call("open_repo")`: a command sent by name, told as the handler it reaches.
+                    let (name, recv) = split_label(label);
+                    let sends = recv.is_none() && self.r.command_sent(name, *line).is_some();
+                    let local = target.kind == FlowTargetKind::Local && !inner.is_empty() && !sends;
                     // A helper inside the unit is told where it is called.
                     if !local {
                         let label = label.replace(" .", ".");
@@ -561,14 +802,23 @@ impl Walk<'_, '_> {
                             .call(&label, target, *line, *awaited)
                             .filter(|c| !self.chained(c));
                         match call {
-                            Some(c) => {
+                            Some(mut c) => {
+                                if sends && c.resolution == StoryResolution::Repo {
+                                    c.via = Some(StoryVia::Command);
+                                }
+                                // `(condition)` is not a call: the call decides a branch.
+                                c.nested = arg_of.as_deref().is_some_and(|a| !a.starts_with('('));
+                                c.rescue = self.rescue > 0;
+                                direct.push(self.body.calls.len());
                                 out.push(Piece::Call(self.body.calls.len()));
                                 self.body.calls.push(c);
                             }
                             None => self.body.hidden += 1,
                         }
                     }
-                    out.extend(self.items(inner, false));
+                    if !sends {
+                        out.extend(self.items(inner, false));
+                    }
                     // Conditions with calls come just before their block.
                     skipped = was;
                 }
@@ -579,7 +829,11 @@ impl Walk<'_, '_> {
                     line,
                     children,
                 } => {
+                    direct.clear();
+                    let rescue = matches!(kind, BlockKind::Catch | BlockKind::Finally);
+                    self.rescue += rescue as u32;
                     let mut children = self.items(children, false);
+                    self.rescue -= rescue as u32;
                     let matters = children.iter().any(|c| {
                         !matches!(
                             c,
@@ -625,6 +879,12 @@ impl Walk<'_, '_> {
                     early,
                     ..
                 } => {
+                    // The calls of a `return` statement are on its lines: what they give is
+                    // what the function gives back.
+                    for i in direct.drain(..) {
+                        let c = &mut self.body.calls[i];
+                        c.returned = *kind == ExitKind::Return && c.line >= *line && !c.nested;
+                    }
                     let keep = match kind {
                         // `?` passes an error on. It is on most lines and tells nothing.
                         ExitKind::Throw => {
@@ -677,6 +937,11 @@ impl Walk<'_, '_> {
                 confidence,
                 target,
                 external,
+                returned: false,
+                nested: false,
+                rescue: false,
+                last: false,
+                via: None,
             })
         };
         let unknown = |ty| show(StoryResolution::Unknown, Confidence::Heuristic, None, ty);
@@ -714,6 +979,15 @@ impl Walk<'_, '_> {
                 if data {
                     return None;
                 }
+                // Through an interface or a trait: the method is known, the one that runs is not.
+                let open = kind == SymbolKind::Method
+                    && confidence != Confidence::Exact
+                    && self.t.file(file).is_some_and(|f| f.is_abstract(&name));
+                let confidence = if open {
+                    Confidence::Inferred
+                } else {
+                    confidence
+                };
                 let t = Some((file, name));
                 show(StoryResolution::Repo, confidence, t, None)
             }

@@ -29,7 +29,7 @@ type BoxDef = [row: number, id: string, files: number, lines: number, tests: num
 function box([row, id, files, lines, testFiles, children, doc, symbols, members]: BoxDef): ScopeBox {
   const kind: ScopeKind = members ? "group" : children ? "folder" : "file";
   const name = members ? `${members.length} ${id.split("/").at(-2)}` : id.split("/").at(-1)!;
-  return { id, name, kind, row, files, lines, testFiles, doc, keySymbols: symbols.map(sym), members: members ?? [], children, fanIn: 0, fanOut: 0 };
+  return { id, name, kind, row, files, lines, testFiles, doc, docFrom: null, parts: [], flows: 0, starts: false, keySymbols: symbols.map(sym), members: members ?? [], children, fanIn: 0, fanOut: 0 };
 }
 
 /** "gateway>agents 34 120" and, against the order, "config>^gateway 2 1"; ids relative to `dir`. */
@@ -39,7 +39,7 @@ function links(dir: string, lines: string[]): ScopeLink[] {
     const [ends, imports, calls] = l.split(" ");
     const upward = ends.includes("^");
     const [from, to] = ends.replace("^", "").split(">");
-    return { from: full(from), to: full(to), imports: Number(imports), calls: Number(calls), upward };
+    return { from: full(from), to: full(to), imports: Number(imports), calls: Number(calls), other: [], upward };
   });
 }
 
@@ -70,6 +70,14 @@ function view(path: string, doc: string | null, boxes: BoxDef[], ls: string[], o
     testFiles: o.tests ?? 0,
     otherFiles: o.other ?? 0,
     upward: total ? lk.filter((l) => l.upward).reduce((s, l) => s + l.imports, 0) / total : 0,
+    docFrom: null,
+    rest: [],
+    restParts: 0,
+    restFiles: 0,
+    restLines: 0,
+    restId: null,
+    restLinks: [],
+    flows: 0,
   };
 }
 
@@ -167,16 +175,16 @@ const VIEWS: ScopeView[] = [
 /** Places that are real lines of the mock's files, so the panel can show them. */
 const EVIDENCE: Record<string, LinkEvidence[]> = {
   [`${H}/lifecycle.ts>${H}/errors.ts`]: [
-    { fromPath: `${H}/lifecycle.ts`, line: 30, toPath: `${H}/errors.ts`, names: ["recordAgentHarnessPreflightOwner"], call: false },
-    { fromPath: `${H}/lifecycle.ts`, line: 336, toPath: `${H}/errors.ts`, names: ["recordAgentHarnessPreflightOwner"], call: true },
+    { fromPath: `${H}/lifecycle.ts`, line: 30, toPath: `${H}/errors.ts`, names: ["recordAgentHarnessPreflightOwner"], call: false, kind: null },
+    { fromPath: `${H}/lifecycle.ts`, line: 336, toPath: `${H}/errors.ts`, names: ["recordAgentHarnessPreflightOwner"], call: true, kind: null },
   ],
   [`${H}/lifecycle.ts>${H}/commentary-diagnostics.ts`]: [
-    { fromPath: `${H}/lifecycle.ts`, line: 29, toPath: `${H}/commentary-diagnostics.ts`, names: ["subscribeAgentCommentaryDiagnostics"], call: false },
-    { fromPath: `${H}/lifecycle.ts`, line: 297, toPath: `${H}/commentary-diagnostics.ts`, names: ["subscribeAgentCommentaryDiagnostics"], call: true },
+    { fromPath: `${H}/lifecycle.ts`, line: 29, toPath: `${H}/commentary-diagnostics.ts`, names: ["subscribeAgentCommentaryDiagnostics"], call: false, kind: null },
+    { fromPath: `${H}/lifecycle.ts`, line: 297, toPath: `${H}/commentary-diagnostics.ts`, names: ["subscribeAgentCommentaryDiagnostics"], call: true, kind: null },
   ],
   [`${H}/lifecycle.ts>${H}/settled-turn-finalization-result.ts`]: [
-    { fromPath: `${H}/lifecycle.ts`, line: 35, toPath: `${H}/settled-turn-finalization-result.ts`, names: ["assertSettledTurnFinalizationResult"], call: false },
-    { fromPath: `${H}/lifecycle.ts`, line: 440, toPath: `${H}/settled-turn-finalization-result.ts`, names: ["assertSettledTurnFinalizationResult"], call: true },
+    { fromPath: `${H}/lifecycle.ts`, line: 35, toPath: `${H}/settled-turn-finalization-result.ts`, names: ["assertSettledTurnFinalizationResult"], call: false, kind: null },
+    { fromPath: `${H}/lifecycle.ts`, line: 440, toPath: `${H}/settled-turn-finalization-result.ts`, names: ["assertSettledTurnFinalizationResult"], call: true, kind: null },
   ],
 };
 const FROM_FILES = ["index.ts", "server.ts", "run.ts", "session-lifecycle.ts", "handlers/chat.ts", "handlers/sessions.ts", "startup-checks.ts", "resolve.ts"];
@@ -195,11 +203,11 @@ function evidence(v: ScopeView, from: string, to: string): LinkEvidence[] {
     const fns = names.filter((x) => /^[a-z]/.test(x.name));
     const n = call && fns.length ? fns[i % fns.length] : names[i % names.length];
     const file = source.kind === "file" ? from : `${dir}/${FROM_FILES[Math.floor(i / 5) % FROM_FILES.length]}`;
-    return { fromPath: file, line: call ? 60 + i * 23 : 3 + i, toPath: n.path, names: call ? [n.name] : names.slice(0, 1 + (i % 3)).map((x) => x.name), call };
+    return { fromPath: file, line: call ? 60 + i * 23 : 3 + i, toPath: n.path, names: call ? [n.name] : names.slice(0, 1 + (i % 3)).map((x) => x.name), call, kind: null };
   });
 }
 
-const entry = (path: string, unit: string, line: number, kind: EntryKind, reach: number, doc: string | null): EntryPoint => ({ symbol: `${path}#${unit}`, path, unit, line, kind, doc, reach });
+const entry = (path: string, unit: string, line: number, kind: EntryKind, reach: number, doc: string | null): EntryPoint => ({ symbol: `${path}#${unit}`, path, unit, line, kind, doc, reach, usedBy: 0 });
 const ENTRIES: EntryPoint[] = [
   entry("src/cli/run-main.ts", "runCli", 70, "main", 7, "Runs the openclaw command."),
   entry("src/gateway/server.ts", "startGatewayServer", 204, "main", 9, "Starts the gateway: sessions, channels, plugins and the web socket."),

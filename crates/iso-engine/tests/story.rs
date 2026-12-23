@@ -146,11 +146,14 @@ fn ts_names_from_an_awaited_import() {
              export function promise() { const p = import('./lock.js'); p.acquire() }\n",
         ),
     ]);
-    // `open` is two functions, so neither is claimed; a promise has no `acquire`.
+    // `open` is two functions, each from the module its own function loads; a promise has no
+    // `acquire`.
     assert_eq!(
         edges(&r.e),
         [
             "src/use.ts#named -> src/lock.ts#acquire",
+            "src/use.ts#one -> src/lock.ts#open",
+            "src/use.ts#other -> src/door.ts#open",
             "src/use.ts#renamed -> src/lock.ts#acquire",
             "src/use.ts#whole -> src/lock.ts#acquire",
         ]
@@ -587,8 +590,12 @@ fn paths_inside_a_folder_and_what_visited_counts() {
         ("app/c.ts", "export function main() {}\n"),
     ]);
     let e = &r.e;
-    // A folder and a function in it, both ways round.
-    assert_eq!(paths(e, "lib", "lib/b.ts#low", 5), ["mid:0 > low:3"]);
+    // A folder and a function in it, both ways round. Out of a folder, a path starts where the
+    // folder is entered: `top` is the function nothing else in it calls.
+    assert_eq!(
+        paths(e, "lib", "lib/b.ts#low", 5),
+        ["top:0 > mid:2 > low:3"]
+    );
     assert_eq!(paths(e, "lib/a.ts#top", "lib", 1), ["top:0 > mid:2"]);
     // Nothing calls `main`, so the search ends at once. All it looked at is counted: the four
     // functions of the folder, and `main`.
@@ -614,4 +621,265 @@ fn loops_without_a_head_have_a_short_label() {
     assert_eq!(head("forever"), "[loop] for (;;)");
     assert_eq!(head("until"), "[loop] for (; i < 3; …)");
     assert_eq!(head("each"), "[loop] for (let i = 0; i < 3; …)");
+}
+
+/// The importance of every call of a story, by label.
+fn scores(items: &[StoryItem], out: &mut Vec<(String, u8, iso_core::Confidence)>) {
+    for i in items {
+        match i {
+            StoryItem::Call {
+                label,
+                importance,
+                confidence,
+                children,
+                ..
+            } => {
+                out.push((label.clone(), *importance, *confidence));
+                scores(children, out);
+            }
+            StoryItem::Block { children, .. } => scores(children, out),
+            StoryItem::Exit { .. } => {}
+        }
+    }
+}
+
+/// Twenty functions in `other/many.ts` that all call `name` from `from`.
+fn many_callers(name: &str, from: &str) -> String {
+    let mut s = format!("import {{ {name} }} from '{from}'\n");
+    for i in 0..20 {
+        s += &format!("export function user{i}() {{ {name}('{i}') }}\n");
+    }
+    s
+}
+
+#[test]
+fn a_story_scores_the_calls_that_matter_above_the_rest() {
+    let r = engine(&[
+        (
+            "src/util/text.ts",
+            "export function clean(s: string) { return s.trim() }\n",
+        ),
+        ("other/many.ts", &many_callers("clean", "../src/util/text")),
+        (
+            "src/core/engine.ts",
+            "import { load } from './load'\nimport { save } from './save'\n\
+             export async function runAll(x: string) {\n  const a = load(x)\n  check(a)\n  return save(a)\n}\n\
+             function check(a: string) { if (!a) throw new Error('empty') }\n",
+        ),
+        (
+            "src/core/load.ts",
+            "export function load(x: string) { return parse(read(x)) }\n\
+             function read(x: string) { return x }\nfunction parse(x: string) { return x }\n",
+        ),
+        (
+            "src/core/save.ts",
+            "export function save(x: string) { return write(x) }\nfunction write(x: string) { return x }\n",
+        ),
+        (
+            "src/main.ts",
+            "import { clean } from './util/text'\nimport { runAll } from './core/engine'\n\
+             export async function main(argv: string[]) {\n\
+             \x20 const a = clean(argv[0])\n\
+             \x20 note(a)\n\
+             \x20 try {\n    await runAll(pick(a))\n  } catch (e) {\n    report(e)\n  }\n\
+             \x20 return finish(a)\n}\n\
+             function note(a: string) {}\nfunction pick(a: string) { return a }\n\
+             function report(e: unknown) { note(String(e)) }\n\
+             function finish(a: string) { return a.length }\n",
+        ),
+    ]);
+    let s = r.e.story("src/main.ts", "main", 1).unwrap();
+    let mut got = Vec::new();
+    scores(&s.items, &mut got);
+    let of = |label: &str| {
+        got.iter()
+            .find(|g| g.0 == label)
+            .unwrap_or_else(|| panic!("{label}: {got:?}"))
+            .1
+    };
+    // The call that reaches the most, in another folder, awaited: far above the rest.
+    assert!(of("runAll") >= 50, "{got:?}");
+    for small in ["clean", "note", "pick", "report"] {
+        assert!(of("runAll") > of(small) + 15, "{small}: {got:?}");
+    }
+    // A helper that twenty functions call loses against an equal that only this one calls.
+    assert!(of("clean") < of("note") + 12, "{got:?}");
+    // An argument of another call, and clean-up after an error, count for less than a plain call
+    // of the same size; the call the function returns and ends with counts for more.
+    assert!(of("pick") < of("note"), "{got:?}");
+    assert!(of("report") < of("note"), "{got:?}");
+    assert!(of("finish") > of("note") + 15, "{got:?}");
+    // The same story two levels deep scores the same calls the same.
+    let deep = r.e.story("src/main.ts", "main", 3).unwrap();
+    let mut again = Vec::new();
+    scores(&deep.items, &mut again);
+    for (label, score, _) in &got {
+        assert_eq!(
+            again.iter().find(|g| g.0 == *label).map(|g| g.1),
+            Some(*score),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn only_a_call_through_a_trait_is_doubtful() {
+    let r = engine(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        (
+            "src/store.rs",
+            "pub trait Store {\n    fn save(&self, id: &str);\n}\n\
+             pub struct Disk;\nimpl Disk {\n    pub fn flush(&self) {}\n}\n\
+             pub fn open() -> Disk { Disk }\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod store;\nuse store::{open, Disk, Store};\n\
+             pub fn run(s: &dyn Store, d: &Disk) {\n    s.save(\"a\");\n    d.flush();\n    open();\n}\n",
+        ),
+    ]);
+    let s = r.e.story("src/lib.rs", "run", 1).unwrap();
+    let mut got = Vec::new();
+    scores(&s.items, &mut got);
+    let got: Vec<(&str, iso_core::Confidence)> = got.iter().map(|g| (g.0.as_str(), g.2)).collect();
+    eprintln!("{got:?}");
+    use iso_core::Confidence::*;
+    assert_eq!(
+        got,
+        [
+            ("s.save", Inferred),
+            ("d.flush", Heuristic),
+            ("open", Heuristic)
+        ]
+    );
+}
+
+fn steps(p: &iso_core::ipc::CallPath) -> String {
+    let names: Vec<&str> = p.steps.iter().map(|s| s.target.name.as_str()).collect();
+    names.join(" > ")
+}
+
+#[test]
+fn paths_between_folders_tell_more_than_a_shared_helper() {
+    let r = engine(&[
+        (
+            "lib/fmt.ts",
+            "export function fmt(s: string) { return s }\n",
+        ),
+        ("other/many.ts", &many_callers("fmt", "../lib/fmt")),
+        (
+            "lib/jobs.ts",
+            "export function runJob() {\n  const a = stepA()\n  const b = stepB(a)\n  return stepC(b)\n}\n\
+             function stepA() { return 1 }\nfunction stepB(a: number) { return a }\n\
+             function stepC(b: number) { return b }\n",
+        ),
+        (
+            "app/handlers.ts",
+            "import { fmt } from '../lib/fmt'\nimport { runJob } from '../lib/jobs'\n\
+             export function onMessage() { prepare() }\n\
+             function prepare() { fmt('a'); dispatch() }\n\
+             function dispatch() { runJob() }\n",
+        ),
+    ]);
+    let found = r.e.find_paths("app", "lib", 5).unwrap();
+    let got: Vec<String> = found.paths.iter().map(steps).collect();
+    // The shortest way from `app` into `lib` is the helper that twenty other functions call. It
+    // comes last. Both paths start where `app` is entered, not at its last function.
+    assert_eq!(
+        got,
+        [
+            "onMessage > prepare > dispatch > runJob",
+            "onMessage > prepare > fmt"
+        ]
+    );
+    let fmt = found.paths[1].steps.last().unwrap();
+    assert!(fmt.callers >= 20, "{}", fmt.callers);
+    assert!(found.paths[0].steps.iter().all(|s| s.callers < 5));
+    assert!(found.trail.is_none());
+    // Asked for by name, the helper is an end like any other.
+    assert_eq!(
+        r.e.find_paths("app", "lib/fmt.ts#fmt", 5)
+            .unwrap()
+            .paths
+            .iter()
+            .map(steps)
+            .collect::<Vec<_>>(),
+        ["onMessage > prepare > fmt"]
+    );
+    // One path for each end in the folder, not one for each way to the same end.
+    let r = engine(&[
+        (
+            "lib/a.ts",
+            "export function big() {\n  const x = one()\n  return two(x)\n}\n\
+             function one() { return 1 }\nfunction two(x: number) { return x }\n\
+             export function small() { return 1 }\n",
+        ),
+        (
+            "app/b.ts",
+            "import { big, small } from '../lib/a'\n\
+             export function first() { small(); big() }\nexport function second() { big() }\n",
+        ),
+    ]);
+    let found = r.e.find_paths("app", "lib", 5).unwrap();
+    let got: Vec<String> = found.paths.iter().map(steps).collect();
+    // The end with more to it first. `second` reaches nothing new, so it starts no path.
+    assert_eq!(got, ["first > big", "first > small"]);
+}
+
+#[test]
+fn without_a_path_the_trail_says_where_it_stops() {
+    let r = engine(&[
+        (
+            "a/start.ts",
+            "import { mid } from './mid'\nexport function start() { mid('go') }\n",
+        ),
+        (
+            "a/mid.ts",
+            "import { hop } from '../b/target'\n\
+             export function mid(name: string) {\n\
+             \x20 const table: Record<string, () => void> = { go: hop }\n\
+             \x20 return table[name]()\n}\n",
+        ),
+        (
+            "b/target.ts",
+            "export function hop() { target() }\nexport function target() {}\n\
+             export function alone() {}\n",
+        ),
+    ]);
+    let s =
+        r.e.find_paths("a/start.ts#start", "b/target.ts#target", 5)
+            .unwrap();
+    assert!(s.paths.is_empty());
+    let t = s.trail.expect("a trail");
+    eprintln!("{t:?}");
+    // From the start: `start` and `mid`, one call apart. Back from the target: `hop` calls it,
+    // and nothing calls `hop`.
+    assert_eq!((t.forward, t.forward_calls, t.backward), (2, 1, 2));
+    assert_eq!(
+        t.roots.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["hop"]
+    );
+    // `mid` names `hop` in a table and calls through the table: that is where to look.
+    let stop = &t.stops[0];
+    assert_eq!(
+        (
+            stop.target.name.as_str(),
+            stop.target.path.as_str(),
+            stop.calls
+        ),
+        ("mid", "a/mid.ts", 1)
+    );
+    let lead = stop.lead.as_ref().expect("a lead");
+    assert_eq!((lead.target.name.as_str(), lead.line), ("hop", 3));
+    // A function nothing calls: the trail back ends at once, and says so.
+    let s =
+        r.e.find_paths("a/start.ts#start", "b/target.ts#alone", 5)
+            .unwrap();
+    let t = s.trail.expect("a trail");
+    assert_eq!(t.backward, 1);
+    assert_eq!(
+        t.roots.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["alone"]
+    );
+    assert!(t.stops.iter().all(|s| s.lead.is_none()));
 }

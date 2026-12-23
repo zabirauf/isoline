@@ -1,18 +1,16 @@
-// The file view for full-tier files: reading list on the left, dependency map and call flow on
-// the right, one shared selection, draggable divider. Summary first, detail on demand
-// (docs/ux/progressive-disclosure.md): a Glance / Read / Dig level, relations behind counts,
-// typed signatures with definition peeks, and go to definition with a location history.
+// The file page for full-tier files. Left: the reading list, one card per function, saying who
+// calls each one before anything else. Right: the file's neighbourhood (what it is for, who
+// uses it, how its functions call each other, what it depends on), or the whole file's code.
+// Everything said about calls comes from the functions' stories, and "What happens when this
+// runs" on a card opens that story: one call drawing per function.
 import { AiLine } from "../components/AiLine";
 import type { FileAi } from "../lib/aiRuns";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FileView } from "../ipc/bindings/FileView";
-import type { FlowUnit } from "../ipc/bindings/FlowUnit";
 import type { SymbolTarget } from "../ipc/bindings/SymbolTarget";
-import { cachedFlow } from "../ipc/api";
-import { groupByLayer, isRuntimeModule, searchText, symbolIndex, type Order } from "../lib/cards";
-import { cardState, focusSets, sameTarget, type Target } from "../lib/focus";
-import { hasLoops as anyLoops, numberFlow, unitTitle, type CallItem } from "../lib/flow";
-import { basename, lineRange, middleEllipsis, plural } from "../lib/format";
+import { asRead, groupCards, isRuntimeModule, relations, searchText, symbolIndex, usesByName, type Order, type Rel } from "../lib/cards";
+import { cardState, focusSets, type Target } from "../lib/focus";
+import { lineRange, plural } from "../lib/format";
 import { detailForKey, getPrefs, setPrefs, subscribePrefs, type Detail } from "../lib/prefs";
 import { indexTargets } from "../lib/sig";
 import { prefersReducedMotion } from "../lib/theme";
@@ -22,11 +20,12 @@ import { AiMark, Eyebrow, RichText, Seg } from "../components/ui";
 import { Menu } from "../components/Menu";
 import { usePeek, type PeekSubject, type SymbolPeek } from "../components/Peek";
 import { FileHeader } from "./FileHeader";
-import { FunctionCard, type Rel } from "./FunctionCard";
-import { DepMap, type DepMapHandle } from "./DepMap";
-import { CallFlow } from "./CallFlow";
+import { FunctionCard } from "./FunctionCard";
+import { Inside } from "./Inside";
+import { Neighbourhood } from "./Neighbourhood";
 import { Splitter, initialSplit } from "./Splitter";
 import type { TypeLinkHandlers } from "./Signature";
+import "./file.css";
 
 /** Where the reader is, for the location history. */
 export interface WorkbenchLocation {
@@ -45,7 +44,7 @@ export interface WorkbenchProps {
   restore?: WorkbenchLocation | null;
   restoreNonce?: number;
   onOpenFile(path: string, opts?: { line?: number | null; symbol?: string | null }): void;
-  /** Follow a function's calls across files. */
+  /** What happens when a function runs: its story, across files. */
   onOpenStory(path: string, unit: string): void;
   /** Record the current location before an in-file go to definition. */
   onPushHistory(): void;
@@ -59,79 +58,66 @@ export interface WorkbenchProps {
   onSummarize(): void;
 }
 
-type Mode = "map" | "flow";
+/** The right pane: the file's neighbourhood, or its code. */
+type Tab = "around" | "code";
 
 const usePrefs = () => useSyncExternalStore(subscribePrefs, getPrefs);
+const NO_RELS: Rel[] = [];
 
-export function Workbench({ view, focusName, focusLine, focusNonce, restore, restoreNonce, onOpenFile, onOpenStory, onPushHistory, registerLocation, onOpenAi, ai, onSummarize }: WorkbenchProps) {
+export function Workbench({ view: sent, focusName, focusLine, focusNonce, restore, restoreNonce, onOpenFile, onOpenStory, onPushHistory, registerLocation, onOpenAi, ai, onSummarize }: WorkbenchProps) {
+  const view = useMemo(() => asRead(sent), [sent]);
   const path = view.path;
   const cards = view.functions;
   const prefs = usePrefs();
   const detail = prefs.detail;
   const peek = usePeek();
   const [sel, setSel] = useState<Target | null>(null);
-  const [hover, setHover] = useState<Target | null>(null);
-  const [transitive, setTransitive] = useState(false);
-  const [showTypes, setShowTypes] = useState(false);
-  const [order, setOrder] = useState<Order>("entry");
+  const [hover, setHover] = useState<string | null>(null);
+  const [order, setOrder] = useState<Order>("role");
   const [q, setQ] = useState("");
   const [openCode, setOpenCode] = useState<Set<string>>(new Set());
   const [allOpen, setAllOpen] = useState(false);
-  const [relOpen, setRelOpen] = useState<Map<string, Set<Rel>>>(new Map());
+  const [importsOf, setImportsOf] = useState<Set<string>>(new Set());
   const [moreParams, setMoreParams] = useState<Set<string>>(new Set());
   const [typesOpen, setTypesOpen] = useState(false);
   const [importsOpen, setImportsOpen] = useState(false);
   const [typeFocus, setTypeFocus] = useState<{ name: string; nonce: number } | null>(null);
-  const [importersOpen, setImportersOpen] = useState(false);
-  const [mode, setMode] = useState<Mode>("map");
-  const [stack, setStack] = useState<string[]>([]);
-  const [builtins, setBuiltins] = useState(false);
-  const [showKey, setShowKey] = useState(false);
-  const [cur, setCur] = useState(-1);
-  const [play, setPlay] = useState({ key: 0, animate: true });
+  const [tab, setTab] = useState<Tab>("around");
+  const [reveal, setReveal] = useState<{ line: number; nonce: number } | null>(null);
+  const [usesFocus, setUsesFocus] = useState<{ name: string; nonce: number } | null>(null);
   const [codeStep, setCodeStep] = useState<{ card: string; line: number; nonce: number } | null>(null);
-  const [flows, setFlows] = useState<Record<string, FlowUnit>>({});
-  const [flowError, setFlowError] = useState<string | null>(null);
-  const flyFrom = useRef<Map<string, DOMRect> | null>(null);
-  const mapRef = useRef<DepMapHandle>(null);
   const leftRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLDivElement>(null);
   const [split] = useState(initialSplit);
-  const showExt = prefs.mapExternal;
 
   const syms = useMemo(() => symbolIndex(view), [view]);
   const idx = useMemo(() => indexTargets(view.targets ?? []), [view]);
-  const unitIds = useMemo(() => new Set(view.flowUnits.map((u) => u.id)), [view]);
-  const unitOwner = useMemo(() => Object.fromEntries(view.flowUnits.map((u) => [u.id, u.owner])), [view]);
-  const unitTitles = useMemo(() => Object.fromEntries(view.flowUnits.map((u) => [u.id, unitTitle(u)])), [view]);
   const byName = useMemo(() => new Map(cards.map((c) => [c.name, c])), [cards]);
   const typeNames = useMemo(() => new Set(view.types.map((t) => t.name)), [view]);
-  const groups = useMemo(() => groupByLayer(cards, order), [cards, order]);
+  const groups = useMemo(() => groupCards(cards, order), [cards, order]);
+  const rels = useMemo(() => relations(view.links, new Set(cards.filter((c) => c.test).map((c) => c.name))), [view]);
+  const uses = useMemo(() => usesByName(view), [view]);
+  const users = useMemo(() => new Map(cards.map((c) => [c.name, uses.get(c.qualifiedName)?.files ?? 0])), [cards, uses]);
   const texts = useMemo(() => new Map(cards.map((c) => [c.name, searchText(c)])), [cards]);
   const query = q.trim().toLowerCase();
   const matches = useMemo(() => new Set(cards.filter((c) => !query || texts.get(c.name)!.includes(query)).map((c) => c.name)), [cards, texts, query]);
-  const S = useMemo(() => (sel ? focusSets(cards, sel, { transitive, showTypes }) : null), [sel, cards, transitive, showTypes]);
-  const loops = useMemo(() => anyLoops(Object.values(flows)), [flows]);
+  const S = useMemo(() => (sel ? focusSets(cards, sel, { transitive: false, showTypes: true }) : null), [sel, cards]);
 
   // Reset per-file state when another file opens (per-card overrides are session-only).
   useEffect(() => {
     setSel(null);
     setHover(null);
-    setMode("map");
-    setStack([]);
-    setCur(-1);
     setOpenCode(new Set());
     setAllOpen(false);
-    setRelOpen(new Map());
+    setImportsOf(new Set());
     setMoreParams(new Set());
     setTypesOpen(cards.length === 0);
-    setImportsOpen(cards.length === 0);
+    setImportsOpen(false);
     setTypeFocus(null);
-    setImportersOpen(false);
     setCodeStep(null);
-    setFlows({});
+    setUsesFocus(null);
     setQ("");
   }, [path, cards.length]);
 
@@ -143,16 +129,6 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
     return () => registerLocation(null);
   }, [registerLocation]);
 
-  const loadFlow = useCallback(
-    (unit: string) => {
-      setFlowError(null);
-      cachedFlow(path, unit)
-        .then((u) => setFlows((f) => (f[unit] ? f : { ...f, [unit]: u })))
-        .catch((e: unknown) => setFlowError(String(e)));
-    },
-    [path],
-  );
-
   const scrollCard = useCallback((name: string) => {
     const el = document.getElementById(`card-${name}`);
     if (!el || !leftRef.current) return;
@@ -160,52 +136,41 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
     el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
   }, []);
 
-  const openFlow = useCallback(
-    (unit: string) => {
-      if (mode === "map") flyFrom.current = mapRef.current?.captureRects() ?? null;
-      setStack([unit]);
-      setMode("flow");
-      setCur(-1);
-      setPlay((p) => ({ key: p.key + 1, animate: true }));
-      loadFlow(unit);
-      if (!getPrefs().flowKeySeen) {
-        setShowKey(true);
-        setPrefs({ flowKeySeen: true });
-      }
-    },
-    [mode, loadFlow],
-  );
+  /** Show a line of this file in the code pane. */
+  const revealLine = useCallback((line: number) => {
+    setTab("code");
+    setReveal((r) => ({ line, nonce: (r?.nonce ?? 0) + 1 }));
+  }, []);
 
   const select = useCallback(
     (t: Target | null, from: "graph" | "chip" | "list" | "code" | "history") => {
-      if (t && from === "graph" && sameTarget(t, sel)) t = null;
       setSel(t);
       setHover(null);
-      if (!t) {
-        setMode("map");
-        return;
-      }
+      if (!t) return;
       if (t.kind === "fn") {
-        const card = byName.get(t.id);
-        if (card?.unit && unitIds.has(card.unit)) openFlow(card.unit);
-        else setMode("map");
-        if (from !== "list" && from !== "history") requestAnimationFrame(() => scrollCard(t!.id));
-        if (from !== "graph") requestAnimationFrame(() => mapRef.current?.centerOn(t!.id));
+        // The code pane follows the selection: the function is shown where it starts.
+        const start = byName.get(t.id)?.start;
+        if (start) setReveal((r) => ({ line: start, nonce: (r?.nonce ?? 0) + 1 }));
+        if (from !== "list" && from !== "history") requestAnimationFrame(() => scrollCard(t.id));
       } else {
-        setMode("map");
-        const first = groups.flatMap((g) => g.cards).find((f) => f.uses.includes(t!.id) || f.typeUses.includes(t!.id));
+        const first = groups.flatMap((g) => g.cards).find((f) => f.uses.includes(t.id) || f.typeUses.includes(t.id));
         if (first && from !== "list") requestAnimationFrame(() => scrollCard(first.name));
       }
     },
-    [sel, byName, unitIds, openFlow, scrollCard, groups],
+    [scrollCard, groups, byName],
   );
 
-  // Open with a symbol focused (search result, impact link, go to definition from another file).
+  // Open with a symbol or a line focused (search result, a use in another file, go to
+  // definition). A line is shown in the code pane: that line is the evidence.
   useEffect(() => {
     if (!focusName && !focusLine) return;
     const card = (focusName && byName.get(focusName)) || cards.find((c) => focusLine && c.start <= focusLine && focusLine <= c.end);
+    if (focusLine) revealLine(focusLine);
     if (card) {
-      const t = setTimeout(() => select({ kind: "fn", id: card.name }, "chip"), 60);
+      const t = setTimeout(() => {
+        select({ kind: "fn", id: card.name }, "chip");
+        if (focusLine) revealLine(focusLine);
+      }, 60);
       return () => clearTimeout(t);
     }
     if (focusName && typeNames.has(focusName)) {
@@ -227,61 +192,7 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
     requestAnimationFrame(apply);
   }, [restoreNonce]);
 
-  const curUnitId = stack[stack.length - 1] ?? null;
-  const curUnit = curUnitId ? flows[curUnitId] : undefined;
-  const numbered = useMemo(() => (curUnit ? numberFlow(curUnit.tree, builtins) : null), [curUnit, builtins]);
-  const stepCount = numbered?.steps.length ?? 0;
-
-  const syncCode = useCallback(
-    (line: number) => {
-      if (!curUnitId) return;
-      const owner = unitOwner[curUnitId];
-      setOpenCode((s) => (s.has(owner) ? s : new Set(s).add(owner)));
-      setCodeStep((c) => ({ card: owner, line, nonce: (c?.nonce ?? 0) + 1 }));
-    },
-    [curUnitId, unitOwner],
-  );
-
-  const setStep = useCallback(
-    (i: number) => {
-      if (!numbered || numbered.steps.length === 0) return;
-      const n = Math.max(0, Math.min(numbered.steps.length - 1, i));
-      setCur(n);
-      syncCode(numbered.steps[n].line);
-    },
-    [numbered, syncCode],
-  );
-
-  const drill = useCallback(
-    (unit: string) => {
-      setStack((s) => {
-        const at = s.indexOf(unit);
-        return at >= 0 ? s.slice(0, at + 1) : [...s, unit];
-      });
-      const owner = unitOwner[unit];
-      setSel({ kind: "fn", id: owner });
-      setCur(-1);
-      setPlay((p) => ({ key: p.key + 1, animate: true }));
-      loadFlow(unit);
-      requestAnimationFrame(() => scrollCard(owner));
-    },
-    [unitOwner, loadFlow, scrollCard],
-  );
-
-  const crumb = useCallback(
-    (depth: number) => {
-      const next = stack.slice(0, depth + 1);
-      setStack(next);
-      const owner = unitOwner[next[next.length - 1]];
-      setSel({ kind: "fn", id: owner });
-      setCur(-1);
-      setPlay((p) => ({ key: p.key + 1, animate: true }));
-      requestAnimationFrame(() => scrollCard(owner));
-    },
-    [stack, unitOwner, scrollCard],
-  );
-
-  // ---------- go to definition (spec section 2) ----------
+  // ---------- go to definition ----------
   const cardOf = useCallback(
     (name: string) => {
       const c = byName.get(name);
@@ -349,7 +260,7 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
     [idx, peekFor],
   );
 
-  // Keyboard: Esc clears, arrows step the flow, F focuses the filter, 1 2 3 pick the level.
+  // Keyboard: Esc clears, F focuses the filter, 1 and 2 pick the level.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
@@ -361,11 +272,6 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
         return;
       }
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (mode === "flow" && (e.key === "ArrowRight" || e.key === "ArrowLeft") && !t.closest(".splitter, .mmap-canvas")) {
-        e.preventDefault();
-        setStep(e.key === "ArrowRight" ? cur + 1 : cur < 0 ? 0 : cur - 1);
-        return;
-      }
       const d = detailForKey(e.key);
       if (d) {
         e.preventDefault();
@@ -375,33 +281,21 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
       if (e.key === "f") {
         e.preventDefault();
         filterRef.current?.focus();
-      } else if (mode === "map" && (e.key === "+" || e.key === "=" || e.key === "-")) {
-        e.preventDefault();
-        mapRef.current?.zoomBy(e.key === "-" ? 0.8 : 1.25);
       }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [mode, cur, setStep, select, q]);
+  }, [select, q]);
 
-  const toggleCode = useCallback((name: string) => {
-    setOpenCode((s) => {
+  const toggleIn = (set: React.Dispatch<React.SetStateAction<Set<string>>>) => (name: string) =>
+    set((s) => {
       const n = new Set(s);
       if (n.has(name)) n.delete(name);
       else n.add(name);
       return n;
     });
-  }, []);
-  const toggleRel = useCallback((name: string, r: Rel) => {
-    setRelOpen((m) => {
-      const n = new Map(m);
-      const s = new Set(n.get(name) ?? []);
-      if (s.has(r)) s.delete(r);
-      else s.add(r);
-      n.set(name, s);
-      return n;
-    });
-  }, []);
+  const toggleCode = useCallback(toggleIn(setOpenCode), []);
+  const toggleImports = useCallback(toggleIn(setImportsOf), []);
   const onMoreParams = useCallback((name: string) => setMoreParams((s) => new Set(s).add(name)), []);
 
   const onHeader = useCallback(
@@ -420,8 +314,33 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
     },
     [select, idx],
   );
-  const onPreview = useCallback((name: string | null) => setHover(name ? { kind: "fn", id: name } : null), []);
+  /** A call between two cards: open the caller's code at the calling line, and focus the other. */
+  const onCallLine = useCallback(
+    (caller: string, line: number, other: string) => {
+      onPushHistory();
+      setOpenCode((s) => (s.has(caller) ? s : new Set(s).add(caller)));
+      setCodeStep((c) => ({ card: caller, line, nonce: (c?.nonce ?? 0) + 1 }));
+      setSel({ kind: "fn", id: other });
+      setHover(null);
+    },
+    [onPushHistory],
+  );
+  const onShowUses = useCallback((name: string) => {
+    setTab("around");
+    setUsesFocus((f) => ({ name, nonce: (f?.nonce ?? 0) + 1 }));
+  }, []);
   const openFileCb = useCallback((p: string, line?: number | null) => onOpenFile(p, { line }), [onOpenFile]);
+  /** A symbol named in the neighbourhood: its card, its type, or its line. */
+  const onSymbol = useCallback(
+    (name: string, line: number) => {
+      if (byName.has(name)) select({ kind: "fn", id: name }, "chip");
+      else if (typeNames.has(name)) {
+        setTypesOpen(true);
+        setTypeFocus({ name, nonce: Date.now() });
+      } else if (line) revealLine(line);
+    },
+    [byName, typeNames, select, revealLine],
+  );
 
   const codeContext = useMemo<CodeContext>(
     () => ({
@@ -441,52 +360,17 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
   );
   const cardContexts = useMemo(() => new Map(cards.map((c) => [c.name, { ...codeContext, self: c.name }])), [cards, codeContext]);
 
-  const goToStep = useCallback(
-    (it: CallItem) => {
-      const t = it.target;
-      const name = t.kind === "method" ? (t.of ?? null) : (t.id ?? null);
-      if (name) goToRef.current(name, idx.get(name) ?? null);
-    },
-    [idx],
-  );
-  const openStepPath = useCallback(
-    (it: CallItem) => {
-      const name = it.target.id ?? "";
-      const t = idx.get(name);
-      if (t?.path) onOpenFile(t.path, { symbol: name, line: t.start || null });
-      else {
-        const m = view.modules.find((x) => x.id === it.target.module);
-        if (m?.resolved) onOpenFile(m.resolved, { line: null });
-      }
-    },
-    [idx, view.modules, onOpenFile],
-  );
-
-  const entries = cards.filter((c) => c.exported);
-  const hiddenMap = mode === "flow";
-  const unitRef = curUnit ? view.flowUnits.find((u) => u.id === curUnit.id) : undefined;
-  const flowDesc = curUnit ? (unitRef?.summary ?? (curUnit.method ? null : (byName.get(curUnit.owner)?.summary?.desc ?? byName.get(curUnit.owner)?.doc ?? null))) : null;
-  const flowSig = curUnit && !curUnit.method ? (byName.get(curUnit.owner)?.sig ?? null) : null;
-  const startAt = (
-    <span className="chips">
-      {entries.map((c) => (
-        <button key={c.name} type="button" className="iso-chip" onClick={(e) => (e.metaKey || e.ctrlKey ? goToRef.current(c.name, null) : select({ kind: "fn", id: c.name }, "chip"))}>
-          {c.name}
-        </button>
-      ))}
-    </span>
-  );
   const nDeps = S ? S.deps.size : 0;
   const nUsers = S ? S.users.size : 0;
-  const allDetail = detail === "dig";
+  const selFn = sel?.kind === "fn" ? sel.id : null;
 
   return (
     <div className="workbench">
-      <FileHeader view={view} detail={detail} />
+      <FileHeader view={view} />
       <div className="main" ref={mainRef} style={{ ["--left" as string]: split + "%" }}>
         <div className="pane-left" ref={leftRef}>
           <div className="inner">
-            <Overview view={view} detail={detail} prefs={prefs} startAt={entries.length ? startAt : null} importersOpen={importersOpen || allDetail} onImporters={() => setImportersOpen(true)} onOpenFile={onOpenFile} onOpenAi={onOpenAi} ai={ai} onSummarize={onSummarize} />
+            <Overview view={view} prefs={prefs} onOpenAi={onOpenAi} ai={ai} onSummarize={onSummarize} />
 
             <div className="toolbar" role="toolbar" aria-label="List controls" ref={toolbarRef}>
               <input ref={filterRef} className="search" type="search" placeholder="Filter functions (f)" aria-label="Filter functions" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -495,37 +379,34 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
                 value={detail}
                 onChange={(d: Detail) => setPrefs({ detail: d })}
                 options={[
-                  ["glance", "Glance", "One row per function (1)"],
-                  ["read", "Read", "Descriptions, signatures and steps (2)"],
-                  ["dig", "Dig", "Everything open (3)"],
+                  ["glance", "List", "One row per function (1)"],
+                  ["read", "Cards", "Who calls it, its signature and what it calls (2)"],
                 ]}
               />
               <Menu
-                label={order === "entry" ? "Entry points first" : "Leaves first"}
+                label={order === "role" ? "By use" : "File order"}
                 ariaLabel="Order"
                 align="left"
                 items={[
-                  { kind: "radio", label: "Entry points first", checked: order === "entry", onSelect: () => setOrder("entry") },
-                  { kind: "radio", label: "Leaves first", checked: order === "deps", onSelect: () => setOrder("deps") },
+                  { kind: "radio", label: "By use", checked: order === "role", onSelect: () => setOrder("role") },
+                  { kind: "radio", label: "File order", checked: order === "file", onSelect: () => setOrder("file") },
+                  { kind: "sep" },
+                  {
+                    kind: "action",
+                    label: allOpen ? "Hide all code" : "Show all code",
+                    onSelect: () => {
+                      const next = !allOpen;
+                      setAllOpen(next);
+                      setOpenCode(next ? new Set(cards.map((c) => c.name)) : new Set());
+                      if (next) setPrefs({ detail: "read" });
+                    },
+                  },
                 ]}
               />
-              {allDetail && (
-                <button
-                  type="button"
-                  className="iso-btn"
-                  onClick={() => {
-                    const next = !allOpen;
-                    setAllOpen(next);
-                    setOpenCode(next ? new Set(cards.map((c) => c.name)) : new Set());
-                  }}
-                >
-                  {allOpen ? "Collapse all code" : "Expand all code"}
-                </button>
-              )}
               {sel && (
                 <div className="focusbar">
                   <span>
-                    Focused on <code>{sel.kind === "sym" ? (syms.get(sel.id)?.label ?? sel.id) : sel.id}</code> · <span className="fb-dep">{nDeps} depends on</span> · <span className="fb-user">{nUsers} used by</span>
+                    Focused on <code>{sel.kind === "sym" ? (syms.get(sel.id)?.label ?? sel.id) : sel.id}</code> · <span className="fb-dep">calls {nDeps} here</span> · <span className="fb-user">{sel.kind === "sym" ? `used by ${nUsers}` : `called by ${nUsers} here`}</span>
                   </span>
                   <button type="button" className="iso-btn quiet" onClick={() => select(null, "list")}>
                     Clear (Esc)
@@ -543,7 +424,7 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
               </div>
             )}
 
-            {cards.length === 0 && <p className="muted empty-note">No functions in this file. Its imports and types are listed below.</p>}
+            {cards.length === 0 && <p className="muted empty-note">No functions in this file. Its types and imports are listed below.</p>}
             {query && matches.size === 0 && (
               <p className="muted empty-note">
                 No function matches “{q}”.{" "}
@@ -555,11 +436,11 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
             {groups.map((g) => {
               const visible = g.cards.filter((c) => matches.has(c.name));
               return (
-                <section className={`group group-${detail}`} key={g.level} hidden={visible.length === 0}>
+                <section className={`group group-${detail}`} key={g.role} hidden={visible.length === 0}>
                   <div className="group-h">
                     <h2>{g.title}</h2>
                     <span>
-                      {g.subtitle} · {g.cards.length}
+                      {g.cards.length} · {g.subtitle}
                     </span>
                   </div>
                   {g.cards.map((c) => (
@@ -574,28 +455,33 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
                       syms={syms}
                       codeContext={cardContexts.get(c.name)!}
                       links={links}
-                      relOpen={relOpen.get(c.name) ?? EMPTY_SET}
+                      calls={rels.calls.get(c.name) ?? NO_RELS}
+                      callers={rels.callers.get(c.name) ?? NO_RELS}
+                      use={uses.get(c.qualifiedName)}
+                      importsOpen={importsOf.has(c.name)}
                       allParams={moreParams.has(c.name)}
                       stepLine={codeStep && codeStep.card === c.name ? codeStep.line : null}
                       stepNonce={codeStep && codeStep.card === c.name ? codeStep.nonce : 0}
                       onToggleCode={toggleCode}
-                      onToggleRel={toggleRel}
+                      onToggleImports={toggleImports}
                       onMoreParams={onMoreParams}
                       onHeader={onHeader}
                       onTarget={onTarget}
-                      onPreview={onPreview}
+                      onCallLine={onCallLine}
+                      onPreview={setHover}
                       onOpenFile={openFileCb}
                       onOpenStory={onOpenStory}
+                      onShowUses={onShowUses}
                     />
                   ))}
                 </section>
               );
             })}
 
-            {detail !== "glance" && (
+            {(detail !== "glance" || cards.length === 0) && (
               <>
-                <LocalTypes view={view} context={codeContext} open={typesOpen || allDetail} onToggle={setTypesOpen} focus={typeFocus} />
-                <Imports view={view} context={codeContext} open={importsOpen || allDetail} onToggle={setImportsOpen} onOpenFile={(p) => onOpenFile(p)} onTarget={(t) => select(t, "chip")} />
+                <LocalTypes view={view} context={codeContext} open={typesOpen} onToggle={setTypesOpen} focus={typeFocus} />
+                <Imports view={view} context={codeContext} open={importsOpen} onToggle={setImportsOpen} onOpenFile={(p) => onOpenFile(p)} onTarget={(t) => select(t, "chip")} />
               </>
             )}
           </div>
@@ -605,155 +491,34 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
 
         <div className="pane-right">
           <div className="rbar">
-            <div className="tabs" role="tablist" aria-label="Graph views">
-              <button type="button" role="tab" aria-selected={mode === "map"} onClick={() => setMode("map")}>
-                Dependency map
+            <div className="tabs" role="tablist" aria-label="Beside the cards">
+              <button type="button" role="tab" aria-selected={tab === "around"} onClick={() => setTab("around")} title="What it is for, who uses it, what it depends on">
+                Neighbourhood
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "flow"}
-                onClick={() => {
-                  if (mode === "flow") return;
-                  if (stack.length) {
-                    flyFrom.current = mapRef.current?.captureRects() ?? null;
-                    setPlay((p) => ({ key: p.key + 1, animate: true }));
-                  }
-                  setMode("flow");
-                }}
-              >
-                Call flow
+              <button type="button" role="tab" aria-selected={tab === "code"} onClick={() => setTab("code")} title="The whole file">
+                Code
               </button>
             </div>
-            {mode === "map" ? (
-              <div className="gctl">
-                <button type="button" className="iso-btn" aria-pressed={showExt} onClick={() => setPrefs({ mapExternal: !showExt })}>
-                  External imports
-                </button>
-                <button type="button" className="iso-btn" onClick={() => mapRef.current?.fit(true)}>
-                  Fit
-                </button>
-                <Menu
-                  label="More"
-                  items={[
-                    { kind: "toggle", label: "Type-only imports", checked: showTypes, onSelect: () => setShowTypes(!showTypes) },
-                    { kind: "toggle", label: "Transitive", checked: transitive, onSelect: () => setTransitive(!transitive), hint: "impact" },
-                    { kind: "sep" },
-                    { kind: "action", label: "Zoom in", hint: "+", onSelect: () => mapRef.current?.zoomBy(1.25) },
-                    { kind: "action", label: "Zoom out", hint: "−", onSelect: () => mapRef.current?.zoomBy(0.8) },
-                  ]}
-                />
-              </div>
-            ) : (
-              <div className="fctl">
-                <button type="button" className="iso-btn" title="" disabled={!stack.length} onClick={() => setPlay((p) => ({ key: p.key + 1, animate: true }))}>
-                  Replay
-                </button>
-                <button type="button" className="iso-btn" aria-label="Previous call" disabled={!stack.length} onClick={() => setStep(cur < 0 ? 0 : cur - 1)}>
-                  ◀
-                </button>
-                <span className="fpos" aria-live="polite">
-                  {cur < 0 ? "–" : cur + 1} / {stepCount}
-                </span>
-                <button type="button" className="iso-btn" aria-label="Next call" disabled={!stack.length} onClick={() => setStep(cur + 1)}>
-                  ▶
-                </button>
-                <button type="button" className="iso-btn" aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
-                  Key
-                </button>
-                {allDetail ? (
-                  <button
-                    type="button"
-                    className="iso-btn"
-                    aria-pressed={builtins}
-                    onClick={() => {
-                      setBuiltins(!builtins);
-                      setCur(-1);
-                      setPlay((p) => ({ key: p.key + 1, animate: false }));
-                    }}
-                  >
-                    Built-ins
-                  </button>
-                ) : (
-                  <Menu
-                    label="More"
-                    items={[
-                      {
-                        kind: "toggle",
-                        label: "Built-ins",
-                        hint: "Date.now() and the like",
-                        checked: builtins,
-                        onSelect: () => {
-                          setBuiltins(!builtins);
-                          setCur(-1);
-                          setPlay((p) => ({ key: p.key + 1, animate: false }));
-                        },
-                      },
-                    ]}
-                  />
-                )}
+            <span className="rbar-note" title="Calls are possible calls read from the source, the same ones each function's story shows.">
+              {tab === "around" ? "Read from the code. No model wrote this." : `${view.name}, ${plural(view.lines, "line")}`}
+            </span>
+          </div>
+          <div className="stage">
+            <div className="nb-scroll" hidden={tab !== "around"}>
+              <Neighbourhood
+                view={view}
+                focus={usesFocus}
+                onOpenFile={onOpenFile}
+                onReveal={revealLine}
+                onSymbol={onSymbol}
+                inside={<Inside cards={cards} links={view.links} users={users} sel={selFn} hover={hover} onSelect={(n) => select(n ? { kind: "fn", id: n } : null, "graph")} onHover={setHover} onCallLine={onCallLine} />}
+              />
+            </div>
+            {tab === "code" && (
+              <div className="whole-file">
+                <CodeView key={path} path={path} fit={false} context={codeContext} stepLine={reveal?.line ?? null} stepNonce={reveal?.nonce ?? 0} ariaLabel={`${view.name}, whole file`} />
               </div>
             )}
-          </div>
-          <div className={`stage${mode === "flow" ? " flowmode" : ""}`}>
-            <DepMap
-              ref={mapRef}
-              view={view}
-              sel={sel}
-              hover={hover}
-              showExt={showExt}
-              showTypes={showTypes}
-              transitive={transitive}
-              query={q}
-              matches={matches}
-              syms={syms}
-              hidden={hiddenMap}
-              onSelect={(t) => select(t, "graph")}
-              onHover={setHover}
-              onOpenFile={(p) => onOpenFile(p)}
-              onGoTo={(name) => goToRef.current(name, null)}
-              onShowExt={() => setPrefs({ mapExternal: true })}
-            />
-            {mode === "flow" &&
-              (!stack.length ? (
-                <section className="flowpane flow-empty">
-                  <p className="muted">Select a function to see its calls in order.</p>
-                  {entries.length > 0 && (
-                    <div className="flow">
-                      <span className="lab">Start at</span>
-                      {startAt}
-                    </div>
-                  )}
-                </section>
-              ) : curUnit ? (
-                <CallFlow
-                  unit={curUnit}
-                  stack={stack}
-                  titles={unitTitles}
-                  units={unitIds}
-                  desc={flowDesc}
-                  builtins={builtins}
-                  cur={cur}
-                  playKey={play.key}
-                  animate={play.animate}
-                  flyFrom={flyFrom}
-                  hasLoops={loops}
-                  onStep={setStep}
-                  onDrill={drill}
-                  onCrumb={crumb}
-                  onLine={syncCode}
-                  detail={detail}
-                  sig={flowSig}
-                  links={links}
-                  showKey={showKey}
-                  onGoToStep={goToStep}
-                  onOpenStepPath={openStepPath}
-                />
-              ) : (
-                <section className="flowpane">
-                  <p className="muted flow-wait">{flowError ? `Could not load the call flow: ${flowError}` : "Loading the call flow…"}</p>
-                </section>
-              ))}
           </div>
         </div>
       </div>
@@ -761,48 +526,21 @@ export function Workbench({ view, focusName, focusLine, focusNonce, restore, res
   );
 }
 
-const EMPTY_SET: ReadonlySet<Rel> = new Set();
-
-/** The overview box: model text if any, else one line about summaries; "Start at"; "Imported by". */
-function Overview({
-  view,
-  detail,
-  prefs,
-  startAt,
-  importersOpen,
-  onImporters,
-  onOpenFile,
-  onOpenAi,
-  ai,
-  onSummarize,
-}: {
-  view: FileView;
-  detail: Detail;
-  prefs: ReturnType<typeof getPrefs>;
-  startAt: React.ReactNode;
-  importersOpen: boolean;
-  onImporters(): void;
-  onOpenFile: WorkbenchProps["onOpenFile"];
-  onOpenAi(): void;
-  ai: FileAi;
-  onSummarize(): void;
-}) {
-  const peek = usePeek();
+/** Model text about the file, when there is some, and the line that says whether summaries are on. */
+function Overview({ view, prefs, onOpenAi, ai, onSummarize }: { view: FileView; prefs: ReturnType<typeof getPrefs>; onOpenAi(): void; ai: FileAi; onSummarize(): void }) {
   const [more, setMore] = useState(false);
-  const imp = view.importers;
-  const shown = importersOpen ? imp : imp.slice(0, 2);
   const aiLine = ai.kind !== "none" && !(ai.kind === "off" && prefs.aiNoticeHidden);
-  if (!view.overview && !aiLine && !startAt && (detail === "glance" || !imp.length)) return null;
+  if (!view.overview && !aiLine) return null;
   return (
     <section className={`overview${view.overview ? "" : " overview-quiet"}`} aria-labelledby="ov-h">
       {view.overview && (
         <>
           <Eyebrow id="ov-h">What this file does</Eyebrow>
-          <p className={detail === "glance" && !more ? "clamp3" : undefined}>
+          <p className={!more ? "clamp3" : undefined}>
             <RichText text={view.overview.text} />
             <AiMark model={view.overview.model} />
           </p>
-          {detail === "glance" && !more && (
+          {!more && (
             <button type="button" className="link-quiet" onClick={() => setMore(true)}>
               More
             </button>
@@ -810,36 +548,6 @@ function Overview({
         </>
       )}
       {aiLine && <AiLine ai={ai} hidden={prefs.aiNoticeHidden} onOpenAi={onOpenAi} onSummarize={onSummarize} id={view.overview ? undefined : "ov-h"} />}
-      {startAt && (
-        <div className="flow">
-          <span className="lab">Start at</span>
-          {startAt}
-        </div>
-      )}
-      {detail !== "glance" && imp.length > 0 && (
-        <div className="flow">
-          <span className="lab">Imported by</span>
-          <span className="chips importers">
-            <span className="muted">{plural(imp.length, "file")}</span>
-            {shown.map((f) => (
-              <button
-                key={f.path}
-                type="button"
-                className="pathlink"
-                {...peek.bind(() => ({ kind: "text", title: f.path, body: <span className="muted">{f.line ? `Imports this file at line ${f.line}.` : "Imports this file."} Click to open it.</span> }))}
-                onClick={() => onOpenFile(f.path, { line: f.line })}
-              >
-                {importersOpen ? f.path : middleEllipsis(basename(f.path), 18)}
-              </button>
-            ))}
-            {!importersOpen && imp.length > 2 && (
-              <button type="button" className="link-quiet" onClick={onImporters}>
-                + {imp.length - 2} more
-              </button>
-            )}
-          </span>
-        </div>
-      )}
     </section>
   );
 }

@@ -44,7 +44,7 @@ process.on("exit", () => {
   } catch {}
 });
 
-const R = await recorder({ outDir, W, H, prefs: { detail: "read", mapExternal: false, flowKeySeen: true, hintSeen: true, aiNoticeHidden: true } });
+const R = await recorder({ outDir, W, H, prefs: { detail: "read", hintSeen: true, aiNoticeHidden: true } });
 const { page, startCast, pause, resume, caption, chapter, ring, keys, card, glide, glideTo, click, typeSlow, press, finish } = R;
 const T0 = Date.now();
 const mark = (s) => console.log(`${((Date.now() - T0) / 1000).toFixed(1)}s ${s}`);
@@ -275,7 +275,7 @@ await ring(".impact-panel", "still called", 6, true);
 await sleep(4800);
 await ring(null);
 const first = rph.li.locator(".impact-callers .filelink").first();
-await caption("Open any caller in the reader", "The map, cards and call flow, at the line that calls it.");
+await caption("Open any caller in the reader", "Its cards and neighbourhood, with the code at the line that calls it.");
 await click(first, 800);
 await page.locator(".iso-card").first().waitFor({ timeout: 20000 });
 await sleep(3800);

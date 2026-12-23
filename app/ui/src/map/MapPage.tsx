@@ -6,11 +6,12 @@ import type { EntryPoint } from "../ipc/bindings/EntryPoint";
 import type { IndexProgress } from "../ipc/bindings/IndexProgress";
 import type { RepoSummary } from "../ipc/bindings/RepoSummary";
 import type { ScopeBox } from "../ipc/bindings/ScopeBox";
+import type { ScopeRest } from "../ipc/bindings/ScopeRest";
 import type { ScopeView } from "../ipc/bindings/ScopeView";
 import { api } from "../ipc/api";
 import { fmtInt, num, plural } from "../lib/format";
-import { fmtCompact, looksLikeFile, mainLinks } from "../lib/scopeMap";
-import { EvidencePanel, PartPanel, StartHere } from "./MapSide";
+import { fmtCompact, kindNoun, linkKind, looksLikeFile, mainLinks } from "../lib/scopeMap";
+import { EvidencePanel, PartPanel, RestPanel, StartHere } from "./MapSide";
 import { ScopeMap, type LinkRef } from "./ScopeMap";
 import "./map.css";
 
@@ -35,16 +36,22 @@ const PARTIAL_MS = 2500;
 class ScopeCache {
   private views = new Map<string, Promise<ScopeView>>();
   constructor(readonly stamp: string) {}
-  get(path: string): Promise<ScopeView> {
-    let p = this.views.get(path);
+  get(path: string, show: string[] = []): Promise<ScopeView> {
+    const key = [path, ...show].join("\n");
+    let p = this.views.get(key);
     if (!p) {
-      p = api.getScope(path);
-      this.views.set(path, p);
-      p.catch(() => this.views.delete(path));
+      p = api.getScope(path, show);
+      this.views.set(key, p);
+      p.catch(() => this.views.delete(key));
     }
     return p;
   }
 }
+
+/** Parts that the reader asked to see as boxes, by repo and folder. Kept while the app runs, so
+    that coming back to a folder shows it as it was left. */
+const pinned = new Map<string, string[]>();
+const NO_PINS: string[] = [];
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -60,6 +67,17 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
   const [link, setLink] = useState<LinkRef | null>(null);
   const [picking, setPicking] = useState(false);
   const [back, setBack] = useState(false);
+  const pinKey = `${repo.root}\n${path}`;
+  const [pinTick, setPinTick] = useState(0);
+  const pins = useMemo(() => pinned.get(pinKey) ?? NO_PINS, [pinKey, pinTick]);
+  const setPins = useCallback(
+    (next: string[]) => {
+      if (next.length) pinned.set(pinKey, next);
+      else pinned.delete(pinKey);
+      setPinTick((n) => n + 1);
+    },
+    [pinKey],
+  );
 
   const busy = !!indexing;
   const stamp = `${repo.root}\n${repo.rootHash}\n${repo.indexed}\n${busy ? tick : "done"}\n${retry}`;
@@ -77,7 +95,7 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
   useEffect(() => {
     let alive = true;
     cacheRef.current
-      .get(path)
+      .get(path, pins)
       .then((v) => {
         if (!alive) return;
         setView((old) => (old && JSON.stringify(old) === JSON.stringify(v) ? old : v));
@@ -92,7 +110,7 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
     return () => {
       alive = false;
     };
-  }, [path, stamp]);
+  }, [path, stamp, pins]);
 
   // Another repo: nothing of the old one stays on screen.
   const root = useRef(repo.root);
@@ -111,7 +129,8 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
   }, [shownPath]);
 
   const box = view?.boxes.find((b) => b.id === selected) ?? null;
-  const linkShown = link && view?.links.some((l) => l.from === link.from && l.to === link.to) ? link : null;
+  const rest = (!box && view?.rest.find((r) => r.id === selected)) || null;
+  const linkShown = link && (view?.links.some((l) => l.from === link.from && l.to === link.to) || view?.restLinks.some((l) => l.from === link.from && l.to === link.to)) ? link : null;
 
   const select = useCallback((id: string | null) => {
     setSelected(id);
@@ -121,7 +140,9 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
     if (id && !looksLikeFile(id)) void cacheRef.current.get(id).catch(() => {});
   }, []);
 
-  const open = useCallback((b: ScopeBox) => (b.kind === "file" ? onOpenFile(b.id) : onPath(b.id)), [onOpenFile, onPath]);
+  const open = useCallback((b: ScopeBox | ScopeRest) => (b.kind === "file" ? onOpenFile(b.id) : onPath(b.id)), [onOpenFile, onPath]);
+  const pin = (id: string) => setPins([...pins.filter((p) => p !== id), id]);
+  const unpin = (id: string) => setPins(pins.filter((p) => p !== id));
 
   /** Goes to a crumb. A folder that holds only one folder shows that one, so going up skips the
       crumbs that would show this same level again. */
@@ -165,6 +186,8 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
   }, [picking, link, selected, back, up]);
 
   const drawn = useMemo(() => (view ? mainLinks(view.boxes, view.links).length : 0), [view]);
+  /** Kinds of links here that are not calls or imports, for the key under the map. */
+  const kinds = useMemo(() => [...new Set((view?.links ?? []).map(linkKind).filter((k) => k !== null))], [view]);
   const upLinks = useMemo(() => (view ? view.links.filter((l) => l.upward) : []), [view]);
   const isRoot = !view || view.crumbs.length <= 1;
   const here = view?.crumbs[view.crumbs.length - 1]?.name ?? repo.name;
@@ -227,7 +250,7 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
             ) : (
               <>
                 <div className="mbar">
-                  <span className="say">{picking && box ? `Click the part you want to reach from ${box.name}.` : view.links.length ? "Each part uses the parts below it." : view.boxes.length > 1 && !busy ? "These parts do not use each other." : ""}</span>
+                  <span className="say">{picking && box ? `Click the part you want to reach from ${box.name}.` : view.links.length ? "Each part uses the parts below it." : view.boxes.length > 1 && !busy ? "No calls or imports between these parts were found." : ""}</span>
                   {error ? (
                     <span className="err" role="alert">
                       Could not open {path}: {error}{" "}
@@ -243,7 +266,7 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
                     left.length > 0 && <span className="caption">{left.join(" and ")} not shown.</span>
                   )}
                 </div>
-                <ScopeMap view={view} selected={box?.id ?? null} link={linkShown} picking={picking} back={back} onSelect={select} onOpen={open} onLink={(l) => (setLink(l), setPicking(false))} onPick={pick} onOutside={(p) => (looksLikeFile(p) ? onOpenFile(p) : onPath(p))} />
+                <ScopeMap view={view} selected={box?.id ?? rest?.id ?? null} link={linkShown} picking={picking} back={back} shown={pins} onSelect={select} onOpen={open} onOpenRest={open} onAllRest={() => view.restId && onPath(view.restId)} onLink={(l) => (setLink(l), setPicking(false))} onPick={pick} onOutside={(p) => (looksLikeFile(p) ? onOpenFile(p) : onPath(p))} />
                 {view.links.length > 0 && (
                   <div className="mfoot">
                     {linkShown || box ? (
@@ -252,6 +275,11 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
                         {upLinks.length > 0 && (
                           <>
                             <i className="k-up" /> goes back up
+                          </>
+                        )}
+                        {kinds.length > 0 && (
+                          <>
+                            <i className="k-kind" /> {kinds.map((k) => kindNoun(k)).join(", ")}, not calls
                           </>
                         )}
                         <span className="hint">{linkShown ? "" : "Numbers open the lines, double-click opens a part."}</span>
@@ -265,6 +293,11 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
                       </>
                     ) : (
                       <>
+                        {kinds.length > 0 && (
+                          <>
+                            <i className="k-kind" /> {kinds.map((k) => kindNoun(k)).join(", ")}, where no call joins two parts.{" "}
+                          </>
+                        )}
                         {drawn < view.links.length ? `One main link for each part, ${drawn} of ${view.links.length}. Point at a part to see all of its links.` : "Point at a part to see only its links."}
                         {upLinks.length > 0 && (
                           <button type="button" className="link-quiet accentish" onClick={() => setBack(true)} title={`${Math.max(1, Math.round(view.upward * 100))}% of the imports here go against the order`}>
@@ -285,13 +318,15 @@ export function MapPage({ repo, path, onPath, onOpenFile, onOpenStory, onFindPat
             </details>
           )}
         </div>
-        <aside className="mside" aria-label={linkShown ? "Link" : box ? "Selected part" : "Start here"}>
+        <aside className="mside" aria-label={linkShown ? "Link" : box || rest ? "Selected part" : "Start here"}>
           {view && linkShown ? (
-            <EvidencePanel view={view} link={linkShown} backTo={box?.name ?? null} onBack={() => setLink(null)} onLink={setLink} onOpenFile={onOpenFile} />
+            <EvidencePanel view={view} link={linkShown} backTo={box?.name ?? rest?.name ?? null} onBack={() => setLink(null)} onLink={setLink} onOpenFile={onOpenFile} />
           ) : view && box ? (
-            <PartPanel key={box.id} view={view} box={box} picking={picking} onClose={() => select(null)} onOpen={open} onOpenPath={onPath} onLink={setLink} onPicking={setPicking} onOpenFile={onOpenFile} onOpenStory={onOpenStory} />
+            <PartPanel key={box.id} view={view} box={box} picking={picking} pinned={pins.includes(box.id)} onClose={() => select(null)} onOpen={open} onOpenPath={onPath} onLink={setLink} onPicking={setPicking} onOpenFile={onOpenFile} onOpenStory={onOpenStory} onSelect={select} onUnpin={unpin} />
+          ) : view && rest ? (
+            <RestPanel key={rest.id} view={view} part={rest} onClose={() => select(null)} onOpen={open} onPin={pin} onLink={setLink} />
           ) : (
-            <StartHere key={path} entries={entries?.path === path ? entries.list : null} failed={!!entries?.failed} busy={busy} onOpenStory={onOpenStory} onOpenFile={onOpenFile} />
+            <StartHere key={path} entries={entries?.path === path ? entries.list : null} failed={!!entries?.failed} busy={busy} here={isRoot ? null : here} onOpenStory={onOpenStory} onOpenFile={onOpenFile} />
           )}
         </aside>
       </div>

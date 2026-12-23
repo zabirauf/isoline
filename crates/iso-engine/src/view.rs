@@ -1,6 +1,8 @@
 //! Read-side operations: file view, call flow, source, tree, search, impact.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+mod neighbourhood;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, anyhow};
 use iso_core::cache::DerivedKind;
@@ -126,7 +128,8 @@ impl Engine {
             .ok_or_else(|| anyhow!("not indexed: {path}"))
     }
 
-    /// Everything the reading list and the dependency map need for one file.
+    /// Everything the file page needs: the function cards, and the file's neighbourhood. What
+    /// it says about calls inside the file comes from the story of each function.
     pub fn file_view(self: &std::sync::Arc<Self>, path: &str) -> Result<FileView> {
         let row = self.fresh_row(path)?;
         let facts = self.facts_for(&row)?;
@@ -136,6 +139,11 @@ impl Engine {
             std::fs::read_to_string(self.root.join(path)).unwrap_or_default()
         };
         let src_lines: Vec<&str> = source.lines().collect();
+        let purpose = if row.tier == Tier::Text {
+            neighbourhood::purpose(row.lang, &head_of(&self.root.join(path)))
+        } else {
+            neighbourhood::purpose(row.lang, &source)
+        };
         let mut imports = self
             .index
             .read(|c| iso_index::imports_for_file(c, row.id))?;
@@ -183,20 +191,7 @@ impl Engine {
             .enumerate()
             .map(|(i, s)| (s.qualified_name.clone(), i))
             .collect();
-        let top_by_name: HashMap<&str, usize> = card_syms
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.parent.is_none())
-            .map(|(i, s)| (s.name.as_str(), i))
-            .collect();
-        let types: HashSet<&str> = facts
-            .symbols
-            .iter()
-            .filter(|s| s.kind.is_type_like() || s.kind == SymbolKind::Impl)
-            .map(|s| s.name.as_str())
-            .collect();
         let n = card_syms.len();
-        let mut calls: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); n];
         let mut uses: Vec<Vec<String>> = vec![Vec::new(); n];
         let mut type_uses: Vec<Vec<String>> = vec![Vec::new(); n];
         let import_local: HashSet<&str> = binds.keys().map(|s| s.as_str()).collect();
@@ -220,21 +215,6 @@ impl Engine {
             let Some((_, from)) = card_of(q, &card_ix) else {
                 continue;
             };
-            let target = match c.receiver.as_deref() {
-                None => top_by_name.get(c.name.as_str()).copied(),
-                Some("this" | "self" | "Self" | "cls") => card_syms[from]
-                    .parent
-                    .as_ref()
-                    .and_then(|p| card_ix.get(&format!("{p}.{}", c.name)).copied()),
-                Some(r) if types.contains(r) => card_ix.get(&format!("{r}.{}", c.name)).copied(),
-                _ => None,
-            };
-            if let Some(t) = target {
-                if t != from {
-                    calls[from].entry(t).or_insert(c.line);
-                }
-                continue;
-            }
             let head = c
                 .receiver
                 .as_deref()
@@ -276,30 +256,32 @@ impl Engine {
             let u = uses[i].clone();
             type_uses[i].retain(|t| !u.contains(t));
         }
-        let mut g = Graph::new(n);
-        for (a, outs) in calls.iter().enumerate() {
-            for &b in outs.keys() {
-                g.add_edge(a, b);
-            }
-        }
-        let levels = iso_graph::layers(&g);
-        let mut called_by: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (a, outs) in calls.iter().enumerate() {
-            for &b in outs.keys() {
-                called_by[b].push(a);
-            }
-        }
         let flow_units = self.flow_units_for(&row, &source)?;
         let unit_ids: HashSet<&str> = flow_units.iter().map(|u| u.id.as_str()).collect();
+        // Calls between the cards: what the story of each function shows, one level deep.
+        let told = if flow_units.is_empty() {
+            Vec::new()
+        } else {
+            self.unit_calls(&row)
+        };
+        let inside = neighbourhood::in_file(&row.path, &card_syms, &told);
+        let mut calls: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut called_by: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut g = Graph::new(n);
+        for l in &inside.links {
+            let (a, b) = (card_ix[&l.from], card_ix[&l.to]);
+            g.add_edge(a, b);
+            calls[a].push(b);
+            called_by[b].push(a);
+        }
+        let levels = iso_graph::layers(&g);
+        let uses_of = self.file_uses(&row, &facts)?;
         let cached = self.cached_ai(&row, &facts, &flow_units);
         let summaries = &cached.summaries;
         let mut functions = Vec::with_capacity(n);
         for (i, s) in card_syms.iter().enumerate() {
             let id = SymbolId::new(&row.path, &s.qualified_name, s.kind);
-            let external_callers = self
-                .index
-                .read(|c| iso_index::external_caller_count(c, id, row.id))
-                .unwrap_or(0);
+            let external_callers = uses_of.callers.get(&id).copied().unwrap_or(0);
             let name_of = |j: &usize| card_syms[*j].qualified_name.clone();
             functions.push(FnCard {
                 id,
@@ -313,8 +295,10 @@ impl Engine {
                 signature: s.signature.clone(),
                 doc: s.doc.clone(),
                 level: levels[i],
-                calls: calls[i].keys().map(name_of).collect(),
+                calls: calls[i].iter().map(name_of).collect(),
                 called_by: called_by[i].iter().map(name_of).collect(),
+                story: inside.counts[i].clone(),
+                test: crate::story::is_test(&row.path, &s.qualified_name),
                 uses: uses[i].clone(),
                 type_uses: type_uses[i].clone(),
                 external_callers,
@@ -559,6 +543,10 @@ impl Engine {
             } else {
                 levels.iter().max().copied().unwrap_or(0) + 1
             },
+            purpose,
+            used_by: uses_of.view,
+            depends_on: neighbourhood::depends_on(&row, &imports, &all_files, &inside.outside),
+            links: inside.links,
             functions,
             types: types_out,
             modules,
@@ -925,70 +913,117 @@ impl Engine {
         Ok(root)
     }
 
-    /// Symbols and files matching a query.
+    /// Symbols and files for what was typed, the most used first.
+    ///
+    /// Several words may each match the name or the path (`telegram dispatch` finds
+    /// `runTelegramDispatchTurn`, `telegram config` a config type in the Telegram folder). A hit
+    /// counts for how well its name matches, then for how much it is used: every call or type
+    /// use of a symbol, every importer of a file. Tests, fixtures, examples and generated code
+    /// come after the program's own code.
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let q = q.trim();
-        if q.is_empty() {
+        let words: Vec<String> = q
+            .split_whitespace()
+            .take(4)
+            .map(str::to_lowercase)
+            .collect();
+        if words.is_empty() {
             return Ok(Vec::new());
         }
-        let mut hits: Vec<SearchHit> = self
+        // A method typed with its owner, `Engine.index` or `Engine::index`: the whole is looked
+        // for in the qualified name, and its last part must be the name itself.
+        let whole = q.trim().to_lowercase().replace("::", ".");
+        let mut asked: Vec<String> = words.iter().map(|w| w.replace("::", ".")).collect();
+        for w in asked.clone() {
+            let last = w.rsplit('.').next().unwrap_or_default();
+            if !w.contains('/') && last != w && !last.is_empty() && asked.len() < 6 {
+                asked.push(last.to_string());
+            }
+        }
+        let symbols = self
             .index
-            .read(|c| iso_index::search_symbols(c, q, limit))?
+            .read(|c| iso_index::search_symbols(c, &asked, SEARCH_CAP))?;
+        let mut hits: Vec<SearchHit> = symbols
             .into_iter()
-            .map(|(s, path)| {
-                let score = if s.name.eq_ignore_ascii_case(q) {
-                    3.0
-                } else if s.name.to_lowercase().starts_with(&q.to_lowercase()) {
-                    2.0
+            .map(|s| {
+                let (name, path) = (s.name.to_lowercase(), s.path.to_lowercase());
+                let fit: f32 = words.iter().map(|w| name_fit(&s.name, &name, w)).sum();
+                let fit = if s.qualified_name.to_lowercase() == whole {
+                    4.5
                 } else {
-                    1.0
-                } + if s.exported { 0.25 } else { 0.0 };
+                    fit / words.len() as f32
+                };
+                // The words one after the other, as typed: `telegram dispatch` in
+                // `runTelegramDispatchTurn`.
+                let together = words.len() > 1 && name.contains(&words.concat());
+                // A test file, or a test inside a Rust source file.
+                let aside = crate::story::rank::is_aside(&path)
+                    || crate::story::is_test(&s.path, &s.qualified_name);
+                // Uses count in full for a name that is the word, and for half when the word
+                // is only somewhere inside it.
+                let score = fit
+                    + if together { 0.5 } else { 0.0 }
+                    + USE_WEIGHT * (1.0 + s.uses as f32).ln() * fit / 4.0
+                    + if s.exported { 0.25 } else { 0.0 }
+                    - if aside { ASIDE } else { 0.0 }
+                    // Among equals: the shorter name, then the shallower file.
+                    - 0.002 * name.len() as f32
+                    - 0.001 * path.len() as f32;
                 SearchHit {
                     kind: SearchKind::Symbol,
                     name: s.qualified_name,
-                    path,
+                    path: s.path,
                     line: Some(s.start_line),
                     symbol_kind: Some(s.kind),
                     score,
                 }
             })
             .collect();
-        let ql = q.to_lowercase();
-        let files = self.index.read(|c| iso_index::search_paths(c, q, limit))?;
-        let mut fh: Vec<SearchHit> = files
-            .iter()
-            .filter_map(|path| {
-                let pl = path.to_lowercase();
-                let name = pl.rsplit('/').next().unwrap_or(&pl);
-                let score = if name == ql {
-                    3.5
-                } else if name.starts_with(&ql) {
-                    2.5
-                } else if name.contains(&ql) {
-                    1.5
-                } else if pl.contains(&ql) {
-                    0.8
-                } else {
-                    return None;
-                };
-                Some(SearchHit {
-                    kind: SearchKind::File,
-                    name: path.rsplit('/').next().unwrap_or(path).to_string(),
-                    path: path.clone(),
-                    line: None,
-                    symbol_kind: None,
-                    score,
+        let files = self
+            .index
+            .read(|c| iso_index::search_paths(c, &words, limit * 4))?;
+        hits.extend(files.into_iter().map(|(path, importers)| {
+            let low = path.to_lowercase();
+            let name = low.rsplit('/').next().unwrap_or(&low);
+            let stem = name.split('.').next().unwrap_or(name);
+            let fit: f32 = words
+                .iter()
+                .map(|w| {
+                    if name == w || stem == w || low == *w {
+                        3.5
+                    } else if name.starts_with(w.as_str()) {
+                        2.5
+                    } else if name.contains(w.as_str()) {
+                        1.5
+                    } else if low.starts_with(w.as_str()) {
+                        // A path typed from its start.
+                        1.2
+                    } else {
+                        0.8
+                    }
                 })
-            })
-            .collect();
-        fh.sort_by(|a, b| {
+                .sum();
+            let score = fit / words.len() as f32 + USE_WEIGHT * (1.0 + importers as f32).ln()
+                - if crate::story::rank::is_aside(&low) {
+                    ASIDE
+                } else {
+                    0.0
+                }
+                - 0.001 * low.len() as f32;
+            SearchHit {
+                kind: SearchKind::File,
+                name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+                path,
+                line: None,
+                symbol_kind: None,
+                score,
+            }
+        }));
+        hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then(a.path.len().cmp(&b.path.len()))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
         });
-        fh.truncate(limit);
-        hits.extend(fh);
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         Ok(hits)
     }
@@ -1108,6 +1143,16 @@ pub struct CachedAi {
     pub overview: Option<AiText>,
 }
 
+/// The start of a file that is not parsed, for its first comment.
+fn head_of(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(16 * 1024).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn is_ident(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -1218,6 +1263,63 @@ pub fn pack_tree(root: &TreeNode) -> iso_core::ipc::TreePacked {
     }
     walk(root, 0, &mut p, &mut langs, &mut mods);
     p
+}
+
+/// Symbols one search reads from the index before it ranks them.
+const SEARCH_CAP: usize = 20_000;
+/// What uses add to a hit's score, per natural log: 100 uses add 2 to a name that is the
+/// word, as much as the step from a name that only contains it.
+const USE_WEIGHT: f32 = 0.45;
+/// What a test, fixture, example or generated file loses.
+const ASIDE: f32 = 2.5;
+
+/// How well a name matches one word of a search, 1 to 4. A name is read as its parts
+/// (`OpenClawConfig`: open, claw, config; `run_dispatch`: run, dispatch).
+///
+/// - 4: the name is the word
+/// - 3.25 and 3: the word is the first part, or another whole part (`config` in
+///   `OpenClawConfig`)
+/// - 2.75 and 2.25: the word starts the name, or another part (`main` in `maintain`)
+/// - 2: the word is somewhere inside
+/// - 1: only the path has it
+///
+/// `low` is `name` in lower case, as `word` is.
+fn name_fit(name: &str, low: &str, word: &str) -> f32 {
+    if low == word {
+        return 4.0;
+    }
+    // Where one part of a name ends and the next begins.
+    let seam = |before: Option<char>, after: Option<char>| match (before, after) {
+        (Some(b), Some(a)) => {
+            !b.is_alphanumeric()
+                || !a.is_alphanumeric()
+                || (b.is_lowercase() && a.is_uppercase())
+                || (b.is_numeric() != a.is_numeric())
+        }
+        _ => true,
+    };
+    let (mut at, mut best) = (0, 1.0f32);
+    while let Some(i) = low.get(at..).and_then(|rest| rest.find(word)) {
+        let (i, end) = (at + i, at + i + word.len());
+        // Lower case can change a name's length in bytes; then only "inside" is known.
+        let fit = match (name.get(..i), name.get(i..end), name.get(end..)) {
+            (Some(head), Some(_), Some(tail)) if name.len() == low.len() => {
+                let starts = seam(head.chars().next_back(), name[i..].chars().next());
+                let ends = seam(name[..end].chars().next_back(), tail.chars().next());
+                match (starts, ends, i == 0) {
+                    (true, true, true) => 3.25,
+                    (true, true, false) => 3.0,
+                    (true, false, true) => 2.75,
+                    (true, false, false) => 2.25,
+                    _ => 2.0,
+                }
+            }
+            _ => 2.0,
+        };
+        best = best.max(fit);
+        at = i + low[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    best
 }
 
 #[cfg(test)]

@@ -177,7 +177,7 @@ let cutPending = false;
 
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: { width: W, height: H }, deviceScaleFactor: SCALE, colorScheme: "light" });
-await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ detail: "read", mapExternal: false, flowKeySeen: true, hintSeen: true, aiNoticeHidden: true })));
+await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ detail: "read", hintSeen: true, aiNoticeHidden: true })));
 await ctx.addInitScript(OVERLAY);
 const page = await ctx.newPage();
 const problems = [];
@@ -353,22 +353,19 @@ await symHit.waitFor({ timeout: 10000 });
 await click(symHit, 600);
 await page.locator(`.iso-card[data-card="${fnName}"]`).waitFor({ timeout: 20000 });
 await sleep(1200);
-// The search pick focuses the function; clear it so the map shows the whole file.
+// The search pick focuses the function and shows its line; clear it to see the whole file.
 await page.locator(".pane-left").click({ position: { x: 4, y: 4 } });
 await page.keyboard.press("Escape");
-await page.getByRole("tab", { name: "Dependency map" }).click();
+await page.getByRole("tab", { name: "Neighbourhood" }).click();
 await sleep(800);
-await caption("Every function as a card", "Description, typed signature, what it calls and who calls it. Exported entry points come first.");
+await caption("Every function as a card", "Who calls it comes first, with the line of each call. Then its signature and what it calls. What other files use is at the top.");
 await sleep(3500);
 await page.locator(".pane-left").click({ position: { x: 4, y: 4 } });
-await caption("Glance", "Progressive disclosure: one row per function when you want the shape of a file.", "1");
+await caption("List", "One row per function when you want the shape of a file.", "1");
 await ring(page.locator('.iso-seg[aria-label="Detail"]'), null, 4);
 await press("1", ["1"], 2600);
-await caption("Read", "The default: signatures and relations, details folded away.", "2");
+await caption("Cards", "The default: callers, signatures and calls.", "2");
 await press("2", ["2"], 2200);
-await caption("Dig", "Everything: every parameter with defaults, layers, all relation rows open.", "3");
-await press("3", ["3"], 2600);
-await press("2", null, 600);
 await ring(null);
 
 // 4. Typed signatures: origin colors, peek, cmd-hold, jump to definition, back
@@ -410,25 +407,25 @@ await page.locator(`.iso-card[data-card="${fnName}"]`).waitFor({ timeout: 10000 
 await glide(W * 0.86, H * 0.28, 600);
 await sleep(1500);
 
-// 5. Dependency map
+// 5. The file's neighbourhood
 mark("map");
-await chapter("5 · Dependency map");
-const mapTab = page.getByRole("tab", { name: "Dependency map" });
-await click(mapTab, 700);
+await chapter("5 · Neighbourhood");
+const aroundTab = page.getByRole("tab", { name: "Neighbourhood" });
+await click(aroundTab, 700);
 await sleep(1200);
-await caption("Dependency map", "This file's functions in layers by call depth, with what they import, grouped by module color.");
-const ext = page.getByRole("button", { name: "External imports" });
-if (await ext.count()) {
-  await click(ext, 700);
-  await sleep(1400);
-  await caption("Show what the file imports", "Imported modules in their module colors, with the symbols each function uses.");
-  await sleep(2600);
+await caption("What the file is for, who uses it, what it depends on", "Read from the code: its own comment, the files that call into it, the folders it leans on. Tests are counted apart.");
+const use = page.locator(".nb-uses .use-ref").first();
+if (await use.count()) {
+  await glideTo(use, 900);
+  await sleep(2400);
 }
-const node = page.locator(".dmap .node").first();
+const node = page.locator(".inside-box").first();
 if (await node.count()) {
+  await node.scrollIntoViewIfNeeded();
+  await caption("Calls inside the file", "Each function sits above what it calls. Point at one to see its callers and what it calls.");
   await glideTo(node, 900);
   await sleep(2200);
-  const node2 = page.locator(".dmap .node").nth(2);
+  const node2 = page.locator(".inside-box").nth(2);
   if (await node2.count()) await glideTo(node2, 800);
   await sleep(2000);
 } else {
@@ -436,17 +433,18 @@ if (await node.count()) {
   await sleep(3000);
 }
 
-// 6. Call flow
+// 6. From a card to its story
 mark("flow");
-await chapter("6 · Call flow");
-const head = page.locator(`.card-h[aria-label="Focus ${fnName} in the graph"]`).first();
-await caption("Call flow: every call in order", "try blocks, callbacks, awaits and conditionals, the same output as the prototype's analyzer.");
-await click(head, 800);
-await page.locator(".ftree .iso-step").first().waitFor({ timeout: 30000 });
-await sleep(2200);
-await caption("Step through it; the code follows", "Each step highlights its line in the card's code.");
-for (let i = 0; i < 5; i++) await press("ArrowRight", ["→"], 750);
-await sleep(1600);
+await chapter("6 · What happens when it runs");
+const storyLink = page.locator(`.iso-card[data-card="${fnName}"] .story-link`).first();
+await storyLink.scrollIntoViewIfNeeded();
+await caption("One drawing of a function's calls: its story", "The card and the story show the same calls. The story follows them across files.");
+await click(storyLink, 800);
+await page.locator(".story svg").first().waitFor({ timeout: 30000 });
+await sleep(3600);
+await page.keyboard.press(`${cmdKey}+BracketLeft`);
+await page.locator(`.iso-card[data-card="${fnName}"]`).waitFor({ timeout: 10000 });
+await sleep(1200);
 
 // 7. Dark theme
 mark("dark");

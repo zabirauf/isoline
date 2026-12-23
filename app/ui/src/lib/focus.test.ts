@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardState, edgeFocus, focusSets } from "./focus";
+import { cardState, focusSets } from "./focus";
 import { lifecycle } from "./testdata";
 
 const cards = lifecycle.functions;
@@ -39,12 +39,9 @@ describe("focus sets", () => {
     expect(S.deps.size).toBe(0);
   });
 
-  it("classifies edges and cards", () => {
+  it("classifies cards", () => {
     const t = { kind: "fn" as const, id: "createAgentHarnessLifecycleDiagnostics" };
     const S = focusSets(cards, t, opt);
-    expect(edgeFocus("createAgentHarnessLifecycleDiagnostics", "emitAgentRunCompleted", t, S, false)).toEqual({ dep: true, user: false });
-    expect(edgeFocus("runAgentHarnessLifecycleAttempt", "createAgentHarnessLifecycleDiagnostics", t, S, false)).toEqual({ dep: false, user: true });
-    expect(edgeFocus("emitAgentRunCompleted", "agentRunDiagnosticBase", t, S, false)).toEqual({ dep: false, user: false });
     expect(cardState("createAgentHarnessLifecycleDiagnostics", t, S)).toBe("sel");
     expect(cardState("emitAgentRunCompleted", t, S)).toBe("dep");
     expect(cardState("runAgentHarnessLifecycleAttempt", t, S)).toBe("user");

@@ -4,6 +4,7 @@ import type { Confidence } from "./Confidence";
 import type { ExitKind } from "./ExitKind";
 import type { StoryResolution } from "./StoryResolution";
 import type { StoryTarget } from "./StoryTarget";
+import type { StoryVia } from "./StoryVia";
 
 /**
  * One step of a story. Blocks keep the control flow around the calls.
@@ -22,6 +23,12 @@ target: StoryTarget | null,
  */
 external: string | null, 
 /**
+ * Set when this is not a direct call: `command` when the callee is reached by its
+ * name across a process boundary (a Tauri command). Draw it as less certain than a
+ * call.
+ */
+via?: StoryVia, 
+/**
  * What happens inside the callee.
  */
 children: Array<StoryItem>, 
@@ -32,4 +39,11 @@ more: boolean,
 /**
  * The callee is already open above this call.
  */
-recursive: boolean, } | { "t": "block", kind: BlockKind, kw: string, label: string, line: number, children: Array<StoryItem>, } | { "t": "exit", kind: ExitKind, label: string, line: number, };
+recursive: boolean, 
+/**
+ * How much the call matters among the calls of its function, 0 to 100: what the
+ * callee reaches, how many others call it, whether the call leaves the folder, and
+ * whether the caller waits for it, returns it or ends with it. The views show the
+ * highest and fold the rest.
+ */
+importance: number, } | { "t": "block", kind: BlockKind, kw: string, label: string, line: number, children: Array<StoryItem>, } | { "t": "exit", kind: ExitKind, label: string, line: number, };

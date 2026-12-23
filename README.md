@@ -22,23 +22,28 @@ GitHub Copilot sign-in, and never before the user turns AI on for a repo.
   for the index's writes (under 10 ms at the 95th percentile), index threads run below normal
   priority on Windows and Linux, and the file tree reaches the UI in a packed form a fifth the
   size of plain JSON.
-- **Map:** one folder as at most 16 boxes, with the parts that use others on top. Click a link to
-  see the lines behind it; open a box to go one level down. *Start here* lists entry points.
-  Tests and other files are left out of the drawing and counted.
+- **Map:** one folder as at most 16 boxes, with the parts that use others on top. The boxes go to
+  the parts that matter most (size, how much the others lean on them, and how much of what runs
+  from the entry points passes through them); the rest is a row of names you can draw or open.
+  Click a link to see the lines behind it; open a box to go one level down. A link that is not a
+  call, such as the commands a Tauri UI sends its backend, is drawn dotted and named. *Start
+  here* lists entry points. Tests and other files are left out of the drawing and counted.
 - **Stories:** follow a function's calls across files as a **sequence**, **data-flow** or
   **architecture** diagram. Fold, group, hide, reorder, rename and annotate its parts, save it,
   or copy it as Mermaid or SVG. A saved diagram keeps your choices, not the picture, so it follows
-  the code. The calls are read from the source, not recorded from a run, and uncertain ones look
-  uncertain.
-- **Paths:** how one function, file or folder reaches another, shortest first.
+  the code. A story opens on the calls that matter and folds the smaller ones into a counted row;
+  *All* shows every call. The calls are read from the source, not recorded from a run: solid
+  when followed through an import or a declared type, dashed through an interface or a trait,
+  dotted when the target is unknown.
+- **Paths:** how one function, file or folder reaches another, the most telling route first.
+  When there is none, the page shows how far the search got and which calls it could not follow.
 - **Changes as chapters:** a comparison or pull request cut into parts that belong together, what
   others depend on first and tests beside what they test, each with a small call diagram, its
   diffs, and a count of what you have read.
-- **Three views per file**, from the prototype: function cards (summary, algorithm steps,
-  notes, calls, imports, callers, code on demand), the dependency map (layers by longest call
-  path, entry points left, external imports right, focus and transitive impact), and the call
-  flow (numbered calls in true execution order inside if, try, catch, loop and callback
-  frames, stepping that highlights each line in Monaco, drill-down into callees).
+- **File page:** function cards (who calls it, signature, what it calls, summary, notes, code
+  on demand) beside the file's neighbourhood: what the file is for, who uses each thing in it,
+  how its functions call each other, and what it depends on. Its calls are the Story view's
+  calls, and each card leads into that function's story.
 - **Five languages in full** (TypeScript, JavaScript, Python, Rust, HTML/CSS), an outline tier
   for Go, Java and C# driven only by tree-sitter query files, and a text tier for everything
   else. The tier is shown on every file.
@@ -111,7 +116,7 @@ nix profile install github:zabirauf/isoline      # or add overlays.default to yo
 | `fixtures/` | Small repos per language with hand-written expected output |
 | `eval/` | Validation repo list and results per round |
 
-Why the app works this way is in `docs/DESIGN.md`. Contracts between the parts are in `CONTRACTS.md`. The build brief, design system and
+Why the app works this way is in `docs/DESIGN.md`. What is still wrong and what comes next is in `docs/ROADMAP.md`. Contracts between the parts are in `CONTRACTS.md`. The build brief, design system and
 prototype are in `docs/handoff/`. Status against the plan is in `docs/STATUS.md`; validation
 results are in `docs/EVAL.md`.
 

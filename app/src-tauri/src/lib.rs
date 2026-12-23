@@ -142,9 +142,13 @@ async fn get_module_map(state: State<'_, AppState>) -> CmdResult<ModuleMap> {
 }
 
 #[tauri::command]
-async fn get_scope(state: State<'_, AppState>, path: String) -> CmdResult<ScopeView> {
+async fn get_scope(
+    state: State<'_, AppState>,
+    path: String,
+    show: Option<Vec<String>>,
+) -> CmdResult<ScopeView> {
     let e = engine(&state)?;
-    blocking(move || e.scope(&path)).await
+    blocking(move || e.scope_showing(&path, &show.unwrap_or_default())).await
 }
 
 #[tauri::command]

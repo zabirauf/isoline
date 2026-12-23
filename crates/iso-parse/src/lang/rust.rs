@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use iso_core::{
-    CallFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language, RefFact,
-    SymbolFact, SymbolKind, TypeFactKind,
+    CallFact, CommandFact, FileFacts, FlowUnit, ImportFact, ImportKind, ImportedName, Language,
+    RefFact, SymbolFact, SymbolKind, TypeFactKind,
 };
 use tree_sitter::Node;
 
@@ -319,7 +319,10 @@ impl<'a> Rs<'a> {
                         None => None,
                     };
                     let scope = n.parent().filter(|_| is_let).unwrap_or(n);
-                    self.bind(p, ty, ctx, (line(n), end_line(scope)));
+                    // `let channel = channel(role);` calls what the name meant before: the
+                    // new binding starts after the statement.
+                    let from = if is_let { end_line(n) + 1 } else { line(n) };
+                    self.bind(p, ty, ctx, (from, end_line(scope)));
                 }
                 let mut c = n.walk();
                 for (i, ch) in n.children(&mut c).enumerate() {
@@ -388,7 +391,7 @@ impl<'a> Rs<'a> {
         }
         let owner = self.name_of(ctx.caller);
         if pat.kind() == "identifier" {
-            return self.types.var(owner, self.t(pat), ty, at);
+            return self.types.var_or_bound(owner, self.t(pat), ty, at);
         }
         if pat.kind() == "tuple_struct_pattern"
             && pat.named_child_count() == 2
@@ -444,11 +447,29 @@ impl<'a> Rs<'a> {
             }
             "call_expression" => {
                 let mut f = e.child_by_field_name("function")?;
-                if f.kind() == "generic_function" {
+                let turbofish = f.kind() == "generic_function";
+                if turbofish {
                     f = f.child_by_field_name("function")?;
                 }
+                let args: Vec<Node> = e
+                    .child_by_field_name("arguments")
+                    .map(|a| a.named_children(&mut a.walk()).collect())
+                    .unwrap_or_default();
+                // `Arc::clone(&x)` and `Box::new(x)` are `x` for what can be called on them.
+                if f.kind() == "scoped_identifier"
+                    && args.len() == 1
+                    && is_transparent(&self.t(f).split_whitespace().collect::<String>())
+                {
+                    return self.simple(args[0], out, depth + 1);
+                }
                 self.simple(f, out, depth + 1)?;
-                out.push_str("()");
+                if turbofish {
+                    // The type of the result was written out: it is not the callee's own.
+                    out.push_str("::<_>");
+                }
+                out.push('(');
+                out.push_str(&self.closure_args(&args, depth).unwrap_or_default());
+                out.push(')');
             }
             "try_expression" => {
                 self.simple(e.named_child(0)?, out, depth + 1)?;
@@ -463,6 +484,150 @@ impl<'a> Rs<'a> {
             _ => return None,
         }
         Some(())
+    }
+
+    /// The arguments of a call when one of them is a closure, for a callee whose result
+    /// depends on what the closure gives back (`blocking(|| Engine::open())`): a closure is
+    /// `|| ` and the value it ends with, anything else is `_`.
+    fn closure_args(&self, args: &[Node], depth: u32) -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(args.len());
+        let mut found = false;
+        for a in args {
+            let mut part = String::from("_");
+            if a.kind() == "closure_expression"
+                && let Some(mut body) = a.child_by_field_name("body")
+            {
+                if body.kind() == "block" {
+                    body = body.named_child(body.named_child_count().checked_sub(1)? as u32)?;
+                }
+                let mut tail = String::new();
+                if self.simple(body, &mut tail, depth + 2).is_some() && tail.len() <= 80 {
+                    part = format!("|| {tail}");
+                    found = true;
+                }
+            }
+            parts.push(part);
+        }
+        found.then(|| parts.join(", "))
+    }
+
+    /// Type parameters of a function that its return type names, with the parameter each one
+    /// is read from: `fn blocking<T>(f: impl FnOnce() -> Result<T>) -> CmdResult<T>`.
+    fn generics(&mut self, n: Node, owner: &str) -> bool {
+        let (Some(tp), Some(ret), Some(params)) = (
+            n.child_by_field_name("type_parameters"),
+            n.child_by_field_name("return_type"),
+            n.child_by_field_name("parameters"),
+        ) else {
+            return false;
+        };
+        let ret = self.t(ret);
+        // Type parameters, and the bound of each one that has one.
+        let mut names: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut c = tp.walk();
+        for p in tp.named_children(&mut c) {
+            let (name, bound) = match p.kind() {
+                "type_identifier" => (Some(p), None),
+                "constrained_type_parameter" => (
+                    p.child_by_field_name("left"),
+                    p.child_by_field_name("bounds"),
+                ),
+                "type_parameter" => (
+                    p.child_by_field_name("name"),
+                    p.child_by_field_name("bounds"),
+                ),
+                "optional_type_parameter" => (p.child_by_field_name("name"), None),
+                _ => (None, None),
+            };
+            if let Some(name) = name.filter(|x| x.kind() == "type_identifier") {
+                names.push((self.t(name), bound.map(|b| self.t(b))));
+            }
+        }
+        let mut c = n.walk();
+        for w in n
+            .named_children(&mut c)
+            .filter(|w| w.kind() == "where_clause")
+        {
+            let mut wc = w.walk();
+            for pred in w.named_children(&mut wc) {
+                let (Some(l), Some(b)) = (
+                    pred.child_by_field_name("left"),
+                    pred.child_by_field_name("bounds"),
+                ) else {
+                    continue;
+                };
+                let (l, b) = (self.t(l), self.t(b));
+                if let Some(slot) = names.iter_mut().find(|x| x.0 == l && x.1.is_none()) {
+                    slot.1 = Some(b);
+                }
+            }
+        }
+        let returned: Vec<&str> = names
+            .iter()
+            .map(|x| x.0)
+            .filter(|t| has_word(ret, t))
+            .collect();
+        if returned.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        let mut index = 0;
+        let mut c = params.walk();
+        for p in params.named_children(&mut c) {
+            if p.kind() != "parameter" {
+                continue;
+            }
+            let i = index;
+            index += 1;
+            let Some(ty) = p.child_by_field_name("type") else {
+                continue;
+            };
+            let mut ty = self.t(ty).trim();
+            // `f: F` with `F: FnOnce() -> T`: the bound says what `F` gives.
+            let bare = ty.trim_start_matches('&').trim_start_matches("mut ").trim();
+            if let Some((_, Some(bound))) = names.iter().find(|x| x.0 == bare) {
+                ty = bound.trim_start_matches(':').trim();
+            }
+            for t in &returned {
+                if has_word(ty, t) {
+                    let text = clip(ty, 160);
+                    self.types.generic(owner, t, i, &text, line(p));
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
+    /// An attribute above the function is `#[tauri::command]`, or `#[command]` with
+    /// `use tauri::command`.
+    fn is_tauri_command(&self, n: Node) -> bool {
+        let mut prev = n.prev_sibling();
+        while let Some(p) = prev {
+            match p.kind() {
+                "attribute_item" => {
+                    let t: String = self.t(p).split_whitespace().collect();
+                    let path = t
+                        .trim_start_matches("#[")
+                        .split(['(', ']'])
+                        .next()
+                        .unwrap_or("");
+                    if path == "tauri::command" {
+                        return true;
+                    }
+                    let imported = self.facts.imports.iter().any(|i| {
+                        i.specifier == "tauri::command" && i.names.iter().any(|x| x.local() == path)
+                    });
+                    if imported {
+                        return true;
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => return false,
+            }
+            prev = p.prev_sibling();
+        }
+        false
     }
 
     /// Parent and qualified name for a new item named `name`.
@@ -530,6 +695,17 @@ impl<'a> Rs<'a> {
         let signature = head_until(n.start_byte(), n, body, self.src);
         let doc = outer_doc(n, self.src);
         let idx = self.add_symbol(n, name, kind, ctx, signature, params, is_async, doc);
+        // `#[tauri::command]`: the UI reaches this function by its name.
+        if kind == SymbolKind::Function && self.is_tauri_command(n) {
+            let name = self.facts.symbols.last().map(|s| s.name.clone());
+            self.facts.commands.push(CommandFact {
+                name: name.unwrap_or_default(),
+                handler: true,
+                symbol: Some(self.names[idx].clone()),
+                via: String::new(),
+                line: line(n),
+            });
+        }
         let inner = Ctx {
             scope: Some(idx),
             from: Some(idx),
@@ -542,6 +718,9 @@ impl<'a> Rs<'a> {
             let (owner, ty) = (self.names[idx].clone(), self.type_text(r));
             self.types
                 .member(TypeFactKind::Returns, &owner, "", &ty, line(r));
+            if self.generics(n, &owner) {
+                self.types.returns_parameter(&owner, &ty, line(r));
+            }
         }
         let mut c = n.walk();
         for (i, ch) in n.children(&mut c).enumerate() {
@@ -1070,6 +1249,21 @@ fn push_children<'a>(n: Node<'a>, ctx: Ctx, stack: &mut Stack<'a>) {
     for ch in n.named_children(&mut c) {
         stack.push((ch, ctx));
     }
+}
+
+/// Constructors of smart pointers: what they give derefs to their argument.
+fn is_transparent(path: &str) -> bool {
+    let mut segs = path.rsplit("::");
+    let (Some(f), Some(ty)) = (segs.next(), segs.next()) else {
+        return false;
+    };
+    matches!(ty, "Arc" | "Rc" | "Box") && matches!(f, "new" | "clone" | "pin")
+}
+
+/// `word` stands in `text` as a whole name.
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == word)
 }
 
 fn is_path_token(kind: &str) -> bool {

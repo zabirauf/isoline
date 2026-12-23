@@ -1,5 +1,6 @@
-//! Where a reader can start: programs, commands, handlers, and exported functions that nothing
-//! in the repo calls but that reach far.
+//! Where a reader can start: programs, commands, handlers, the functions that start a part, and
+//! the public face of a package (exported functions of files that no code here uses). Where a
+//! folder has few of those, the functions that code outside it calls most, named as that.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -10,7 +11,7 @@ use iso_core::{Language, SymbolId};
 use rayon::prelude::*;
 
 use super::classify::{Class, is_tooling};
-use super::data::{Data, symbol_id};
+use super::data::{Data, Rows, symbol_id};
 use super::docs::sentence;
 use crate::Engine;
 
@@ -18,12 +19,21 @@ use crate::Engine;
 const DEPTH: usize = 3;
 /// Functions visited for one entry point at most.
 const VISIT: usize = 3000;
+/// Calls followed to see which parts a flow passes: deeper than a story opens at, because the
+/// parts in the middle of a program are some calls away from where it starts.
+const FLOW_DEPTH: usize = 5;
+/// Functions visited for one flow at most.
+const FLOW_VISIT: usize = 4000;
 /// Candidates looked at in detail for one answer.
 const CHECKS: usize = 300;
 /// How many programs, commands and handlers, and exports are taken in one turn.
 const TURN: [usize; 3] = [4, 4, 2];
 /// Entry points one file gives before the others had their turn.
 const PER_FILE: u32 = 4;
+/// With fewer places to start than this, a folder also shows its most used functions.
+const FEW: usize = 3;
+/// Most used functions shown at most.
+const MOST_USED: usize = 6;
 
 /// Packages whose handlers and commands carry a mark above the function.
 const FRAMEWORKS: &[&str] = &[
@@ -37,19 +47,78 @@ const FRAMEWORKS: &[&str] = &[
     "@nestjs/common",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
-    symbol: u32,
-    kind: EntryKind,
-    reach: u32,
+    pub symbol: u32,
+    pub kind: EntryKind,
+    pub reach: u32,
     /// A program, or a function that starts a part of the repo: `startGatewayServer`.
-    starts: bool,
+    pub starts: bool,
     /// Lines of code of the package or folder that it starts; 0 for a helper program.
-    size: u64,
+    pub size: u64,
     /// Packages around it: the program of the repo comes before those of its plugins.
-    nesting: usize,
+    pub nesting: u32,
     /// In a script, example or tool: only shown when there is nothing else.
-    tooling: bool,
+    pub tooling: bool,
+}
+
+/// Where a reader can start, and which files each start runs through. Found once per state of
+/// the index and kept with the tables (`store`).
+#[derive(Default)]
+pub(crate) struct Entries {
+    /// Best first.
+    pub list: Vec<Candidate>,
+    /// Flows: what runs when a program, command or handler starts, [`FLOW_DEPTH`] calls deep.
+    /// `through.row(file)` is the flows that pass a file.
+    pub through: Rows,
+    /// Beside each entry of `through`: the share of the flow's functions that are in the file.
+    pub share: Vec<f32>,
+    pub flows: u32,
+    /// Files that hold a program start, sorted.
+    pub programs: Vec<u32>,
+}
+
+impl Entries {
+    pub fn new(d: &Data, list: Vec<Candidate>) -> Entries {
+        let starts: Vec<u32> = list
+            .iter()
+            .filter(|c| c.is_start() && !c.tooling)
+            .map(|c| c.symbol)
+            .collect();
+        let mut pairs: Vec<(u32, u32, f32)> = starts
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, &s)| {
+                let files = flow_files(d, s);
+                let all = files.iter().map(|f| f.1).sum::<u32>().max(1) as f32;
+                (files.into_iter()).map(move |(f, n)| (f, i as u32, n as f32 / all))
+            })
+            .collect();
+        pairs.sort_unstable_by_key(|p| (p.0, p.1));
+        let plain: Vec<(u32, u32)> = pairs.iter().map(|p| (p.0, p.1)).collect();
+        let mut programs: Vec<u32> = list
+            .iter()
+            .filter(|c| c.kind == EntryKind::Main && !c.tooling)
+            .map(|c| d.symbols[c.symbol as usize].file)
+            .collect();
+        programs.sort_unstable();
+        programs.dedup();
+        Entries {
+            through: Rows::new(d.paths.len(), &plain),
+            share: pairs.into_iter().map(|p| p.2).collect(),
+            flows: starts.len() as u32,
+            programs,
+            list,
+        }
+    }
+}
+
+impl Candidate {
+    /// Something that runs: a program, a command, a handler, or the function that starts a part.
+    /// An export that nothing calls is only a guess.
+    pub fn is_start(&self) -> bool {
+        self.kind != EntryKind::Export || self.starts
+    }
 }
 
 /// Languages with flow units: only those can open a story.
@@ -93,21 +162,109 @@ impl Engine {
                 break;
             }
         }
+        // A library has no place where it starts: what others call most is the way in.
+        if out.len() < FEW.min(limit) {
+            let room = (limit - out.len()).min(MOST_USED);
+            let known: HashSet<SymbolId> = out.iter().map(|e| e.symbol).collect();
+            let used = self.most_used(&d, &place, room, &known)?;
+            out.extend(used);
+        }
         d.starts.lock().insert(key, out.clone());
+        Ok(out)
+    }
+
+    /// The exported functions of a place that code outside it calls most. At the root nothing
+    /// is outside, so there it is the code outside the function's own part.
+    fn most_used(
+        &self,
+        d: &Data,
+        place: &super::parts::Place,
+        limit: usize,
+        known: &HashSet<SymbolId>,
+    ) -> Result<Vec<EntryPoint>> {
+        let parts: Vec<&Range<usize>> = place.children.iter().map(|c| &c.files).collect();
+        let part_of = |f: usize| parts.iter().position(|r| r.contains(&f));
+        // The place holds all the code there is (the root, or the one folder with code in it).
+        let code = |r: &Range<usize>| d.count(r, Class::Code);
+        let whole = parts.iter().map(|r| code(r)).sum::<u32>() == code(&(0..d.paths.len()));
+        let mut found: Vec<(u32, usize)> = Vec::new();
+        for (i, r) in parts.iter().enumerate() {
+            for f in (**r).clone() {
+                if d.classes[f] != Class::Code || !has_flow(d.langs[f]) {
+                    continue;
+                }
+                for s in d.symbols_of(f) {
+                    if !d.symbols[s].callable || !d.symbols[s].exported {
+                        continue;
+                    }
+                    let callers = d.calls.into.row(s).iter().filter(|&&c| {
+                        let from = d.symbols[c as usize].file as usize;
+                        d.in_code(c)
+                            && match whole {
+                                true => part_of(from) != Some(i),
+                                false => part_of(from).is_none(),
+                            }
+                    });
+                    let n = callers.count() as u32;
+                    if n > 0 {
+                        found.push((n, s));
+                    }
+                }
+            }
+        }
+        found.sort_unstable_by_key(|&(n, s)| (std::cmp::Reverse(n), s));
+        let folders = folder_ids(d);
+        let mut out = Vec::new();
+        for (used_by, s) in found.into_iter().take(CHECKS) {
+            if out.len() >= limit {
+                break;
+            }
+            let sym = &d.symbols[s];
+            let file = sym.file as usize;
+            let (unit, doc) = self.symbol_name(symbol_id(sym))?;
+            if unit.is_empty() || known.contains(&symbol_id(sym)) || !self.has_unit(d, file, &unit)
+            {
+                continue;
+            }
+            out.push(EntryPoint {
+                symbol: symbol_id(sym),
+                path: d.paths[file].to_string(),
+                unit,
+                line: sym.line,
+                kind: EntryKind::Used,
+                doc: doc.as_deref().and_then(sentence),
+                reach: reach(d, &folders, s as u32),
+                used_by,
+            });
+        }
         Ok(out)
     }
 
     /// Every candidate of the repo, found once.
     pub(super) fn candidates_of<'a>(&self, d: &'a Data) -> &'a [Candidate] {
+        &self.entries_of(d).list
+    }
+
+    /// The candidates and the files their flows pass, found once.
+    pub(super) fn entries_of<'a>(&self, d: &'a Data) -> &'a Entries {
         // Reading the index only fails when the database is gone, and then nothing else works.
         d.entries
-            .get_or_init(|| self.candidates(d).unwrap_or_default())
+            .get_or_init(|| Entries::new(d, self.candidates(d).unwrap_or_default()))
     }
 
     /// Every candidate of the repo, best first.
     fn candidates(&self, d: &Data) -> Result<Vec<Candidate>> {
         let code = |f: usize| d.classes[f] == Class::Code && has_flow(d.langs[f]);
         let called = |s: usize| d.calls.into.row(s).iter().any(|&c| d.in_code(c));
+        // Code elsewhere uses the file, so the repo holds the users of what it exports: a
+        // function of it that nothing calls is unused or reached in a way the index cannot
+        // see, not a way in. A front file that passes the names on is not a user.
+        let used = |f: usize| {
+            d.links.into.row(f).iter().any(|&u| {
+                let path = &*d.paths[u as usize];
+                d.classes[u as usize] == Class::Code && !is_tooling(path) && !is_front(path)
+            })
+        };
         let mut kinds: HashMap<u32, EntryKind> = HashMap::new();
         let mut parts: HashMap<u32, u64> = HashMap::new();
         for (i, s) in d.symbols.iter().enumerate() {
@@ -130,7 +287,7 @@ impl Engine {
                     // Kept though the program calls it: the reader looks for it by name.
                     parts.insert(i as u32, part);
                 }
-                if part > 0 || !called(i) {
+                if part > 0 || (!called(i) && !used(f)) {
                     kinds.insert(i as u32, EntryKind::Export);
                 }
             }
@@ -155,7 +312,8 @@ impl Engine {
                     EntryKind::Main => package_size(d, symbol),
                     _ => parts.get(&symbol).copied().unwrap_or(0),
                 },
-                nesting: d.packages_around(&d.paths[d.symbols[symbol as usize].file as usize]),
+                nesting: d.packages_around(&d.paths[d.symbols[symbol as usize].file as usize])
+                    as u32,
                 tooling: is_tooling(&d.paths[d.symbols[symbol as usize].file as usize]),
             })
             // An export that goes nowhere explains nothing.
@@ -310,6 +468,7 @@ impl Engine {
             (c.kind == EntryKind::Main)
                 .then(|| self.file_doc(d, file))
                 .flatten()
+                .map(|doc| doc.0)
         });
         Ok(Some(EntryPoint {
             symbol: symbol_id(s),
@@ -319,6 +478,9 @@ impl Engine {
             kind: c.kind,
             doc,
             reach: c.reach,
+            used_by: (d.calls.into.row(c.symbol as usize).iter())
+                .filter(|&&u| d.in_code(u) && d.symbols[u as usize].file != s.file)
+                .count() as u32,
         }))
     }
 
@@ -403,6 +565,38 @@ fn reach(d: &Data, folders: &[u32], symbol: u32) -> u32 {
     found.len() as u32
 }
 
+/// The files that a flow passes, each with the number of its functions that the flow reaches:
+/// those within [`FLOW_DEPTH`] calls of the start.
+fn flow_files(d: &Data, symbol: u32) -> Vec<(u32, u32)> {
+    let mut seen: HashSet<u32> = HashSet::from([symbol]);
+    let mut files: Vec<u32> = Vec::new();
+    let mut level = vec![symbol];
+    for step in 0..=FLOW_DEPTH {
+        let mut next = Vec::new();
+        for &s in &level {
+            files.push(d.symbols[s as usize].file);
+            if step == FLOW_DEPTH || seen.len() > FLOW_VISIT {
+                continue;
+            }
+            for &t in d.calls.out.row(s as usize) {
+                if d.in_code(t) && seen.insert(t) {
+                    next.push(t);
+                }
+            }
+        }
+        level = next;
+    }
+    files.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for f in files {
+        match out.last_mut() {
+            Some(l) if l.0 == f => l.1 += 1,
+            _ => out.push((f, 1)),
+        }
+    }
+    out
+}
+
 /// A number per file for the folder it is in.
 fn folder_ids(d: &Data) -> Vec<u32> {
     let mut ids: HashMap<&str, u32> = HashMap::new();
@@ -430,6 +624,15 @@ fn is_program(d: &Data, path: &str) -> bool {
         "server" | "app" | "manage" if at_top() => true,
         _ => dir == "bin" || dir.ends_with("/bin") || d.packages.programs.iter().any(|p| p == stem),
     }
+}
+
+/// The file through which a package or module is used: `index.ts`, `lib.rs`, `__init__.py`.
+fn is_front(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        name.split('.').next(),
+        Some("index" | "lib" | "mod" | "__init__")
+    )
 }
 
 /// The name says that it starts the thing that the folder is named after.

@@ -5,7 +5,8 @@ import type { ParamInfo } from "../ipc/bindings/ParamInfo";
 import type { SigInfo } from "../ipc/bindings/SigInfo";
 import type { SymbolOrigin } from "../ipc/bindings/SymbolOrigin";
 import type { SymbolTarget } from "../ipc/bindings/SymbolTarget";
-import type { Detail } from "./prefs";
+/** How much of a signature shows: one line, the card's form, or everything written out. */
+export type Detail = "glance" | "read" | "dig";
 
 export type Origin = SymbolOrigin | "unknown";
 

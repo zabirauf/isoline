@@ -203,6 +203,10 @@ pub enum TypeFactKind {
     Returns,
     /// A base class, or a trait the type implements.
     Extends,
+    /// A type parameter that a function's return type names, and the parameter that binds it:
+    /// `name` is the type parameter and `ty` is `0:impl FnOnce() -> Result<T>`, the index of
+    /// the parameter (`self` not counted) and its type.
+    Generic,
 }
 
 /// The type of a name, as written. Calls on a value (`self.index.read()`) are linked with it.
@@ -217,8 +221,9 @@ pub struct TypeFact {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// A type (`Arc<Engine>`), or `=` and an expression whose type it has (`=open()`, `=a.b`;
-    /// arguments are left out, `.await` and `?` are kept). Empty when a name that had a type
-    /// is bound again to something unknown.
+    /// `.await` and `?` are kept). Arguments are left out, except a closure, of which the
+    /// value it ends with is kept: `=blocking(|| Engine::open())`. Empty when a name is bound
+    /// to something unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ty: String,
     pub line: u32,
@@ -231,6 +236,25 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// A command that crosses a process boundary by its name: the function that handles it, or
+/// a place that sends it. Tauri: `#[tauri::command] fn open_repo` and
+/// `invoke("open_repo", …)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFact {
+    /// The name, as a string literal has it at the sending side.
+    pub name: String,
+    /// The handler is declared here; otherwise the command is sent here.
+    #[serde(default)]
+    pub handler: bool,
+    /// Qualified name of the handler, or of the function that sends; `None` at top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// For a sender: the name that is called with the literal, `invoke` or a wrapper of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+    pub line: u32,
+}
+
 /// Everything an extractor learns from one file. Order is source order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFacts {
@@ -241,6 +265,8 @@ pub struct FileFacts {
     pub refs: Vec<RefFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<TypeFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandFact>,
     /// Parse errors were present (the tree still exists).
     #[serde(default)]
     pub has_errors: bool,
@@ -282,6 +308,9 @@ pub enum EdgeKind {
     Import,
     Call,
     TypeUse,
+    /// A command sent by name to its handler in another process (see [`CommandFact`]). Less
+    /// certain than a call: the two sides are matched by a string.
+    Command,
 }
 
 impl EdgeKind {
@@ -290,12 +319,14 @@ impl EdgeKind {
             EdgeKind::Import => "import",
             EdgeKind::Call => "call",
             EdgeKind::TypeUse => "typeuse",
+            EdgeKind::Command => "command",
         }
     }
     pub fn parse(s: &str) -> EdgeKind {
         match s {
             "import" => EdgeKind::Import,
             "typeuse" => EdgeKind::TypeUse,
+            "command" => EdgeKind::Command,
             _ => EdgeKind::Call,
         }
     }

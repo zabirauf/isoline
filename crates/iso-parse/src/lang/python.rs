@@ -367,7 +367,7 @@ impl<'a> Py<'a> {
                         None => u32::MAX,
                     };
                     self.types
-                        .var(self.name_of(ctx.func), self.t(left), ty, (at, end));
+                        .var_or_bound(self.name_of(ctx.func), self.t(left), ty, (at, end));
                 }
             }
             return;
@@ -537,7 +537,7 @@ impl<'a> Py<'a> {
                 if let Some(name) = name.filter(|n| n.kind() == "identifier") {
                     let ty = ch.child_by_field_name("type").map(|t| clip(self.t(t), 160));
                     self.types
-                        .var(self.name_of(Some(idx)), self.t(name), ty, at);
+                        .var_or_bound(self.name_of(Some(idx)), self.t(name), ty, at);
                 }
             }
             self.push_param_parts(p, inner, stack);

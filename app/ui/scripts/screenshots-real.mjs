@@ -2,7 +2,7 @@
 //
 //   iso-cli serve --port 7777 &
 //   node scripts/screenshots-real.mjs --repo <abs path> --file <repo-relative path> \
-//        [--fn <function name>] [--steps 3] [--name prefix] [--port 7777] [--scheme light|dark|both]
+//        [--fn <function name>] [--name prefix] [--port 7777] [--scheme light|dark|both]
 //
 // Fails on page errors, console errors and any request outside 127.0.0.1:<port>.
 import { mkdirSync } from "node:fs";
@@ -18,7 +18,6 @@ const opt = (k, d) => {
 const repo = opt("repo");
 const file = opt("file");
 const fn = opt("fn");
-const steps = Number(opt("steps", "3"));
 const name = opt("name", "real");
 const port = opt("port", "7777");
 const schemes = opt("scheme", "both") === "both" ? ["light", "dark"] : [opt("scheme")];
@@ -36,8 +35,8 @@ const browser = await chromium.launch();
 
 for (const scheme of schemes) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: scheme, deviceScaleFactor: 1 });
-  // A returning reader: first-run hint dismissed, call-flow key already seen.
-  await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ detail: "read", mapExternal: false, flowKeySeen: true, hintSeen: true, aiNoticeHidden: false })));
+  // A returning reader: first-run hint dismissed.
+  await ctx.addInitScript(() => localStorage.setItem("isoline.prefs.v1", JSON.stringify({ detail: "read", hintSeen: true, aiNoticeHidden: false })));
   const page = await ctx.newPage();
   page.on("request", (r) => {
     const u = r.url();
@@ -48,12 +47,12 @@ for (const scheme of schemes) {
   const t0 = Date.now();
   await page.goto(`${base}?backend=http&repo=${encodeURIComponent(repo)}&open=${encodeURIComponent(file)}`);
   await page.locator(".workbench").first().waitFor({ timeout: 120000 });
-  await page.locator(".dmap .node, .plain-file, .iso-card").first().waitFor({ timeout: 120000 }).catch(() => {});
+  await page.locator(".iso-card, .workbench.plain, .nb-sec").first().waitFor({ timeout: 120000 }).catch(() => {});
   await wait(1200);
   console.log(`${scheme}: file view ready in ${Date.now() - t0} ms`);
-  await page.screenshot({ path: `${out}/${name}-map-${scheme}.png` });
+  await page.screenshot({ path: `${out}/${name}-file-${scheme}.png` });
   if (fn && scheme === schemes[0]) {
-    // Hover peek over a type in the signature, the ⌘-hold state, and the Glance level.
+    // Hover peek over a type in the signature, the ⌘-hold state, and the list level.
     const card = page.locator(`.iso-card[data-card="${fn}"]`);
     const ty = card.locator(".iso-sig button.ty").first();
     if (await ty.count()) {
@@ -72,22 +71,25 @@ for (const scheme of schemes) {
     await page.locator(".pane-left").click({ position: { x: 4, y: 4 } });
     await page.keyboard.press("1");
     await wait(500);
-    await page.screenshot({ path: `${out}/${name}-glance-${scheme}.png` });
+    await page.screenshot({ path: `${out}/${name}-list-${scheme}.png` });
     await page.keyboard.press("2");
     await wait(400);
   }
   if (fn) {
-    const head = page.locator(`.card-h[aria-label="Focus ${fn} in the graph"]`);
+    // Focus the function, then open its story: the one drawing of what it calls.
+    const head = page.locator(`.card-h[aria-label="Focus ${fn}"]`);
     if (await head.count()) {
       await head.first().click();
-      await page.locator(".ftree .iso-step").first().waitFor({ timeout: 30000 });
-      await wait(1400);
-      for (let i = 0; i < steps; i++) {
-        await page.keyboard.press("ArrowRight");
-        await wait(150);
+      await page.locator(".iso-card-sel").waitFor({ timeout: 30000 });
+      await wait(700);
+      await page.screenshot({ path: `${out}/${name}-focus-${scheme}.png` });
+      const story = page.locator(`.iso-card[data-card="${fn}"] .story-link`);
+      if (await story.count()) {
+        await story.click();
+        await page.locator(".story svg").first().waitFor({ timeout: 30000 });
+        await wait(900);
+        await page.screenshot({ path: `${out}/${name}-story-${scheme}.png` });
       }
-      await wait(900);
-      await page.screenshot({ path: `${out}/${name}-flow-${scheme}.png` });
     } else {
       problems.push(`no card for ${fn}`);
     }
